@@ -1,9 +1,21 @@
-﻿name: Public source validation
+name: Public source validation
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
+    paths:
+      - "kit"
+      - ".gitmodules"
+      - "tools/**"
+      - "README.md"
+      - ".github/workflows/public-validation.yml"
   pull_request:
+    paths:
+      - "kit"
+      - ".gitmodules"
+      - "tools/**"
+      - "README.md"
+      - ".github/workflows/public-validation.yml"
   workflow_dispatch:
 
 permissions:

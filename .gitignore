@@ -13,3 +13,4 @@ build/
 *.aab
 .venv/
 __pycache__/
+.cache/
