@@ -1,0 +1,30 @@
+[game]
+id = "aomee"
+name = "Age of Mythology: Extended Edition"
+app_name = "AoMEERecomp"
+bundle_id = "com.shietgrupe.aomee"
+executable = "AoMX.exe"
+# Private jobs replace this zero hash from the verified AoMEEFiles manifest.
+# Do not publish hashes of proprietary game inputs in the source repository.
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+image_base = 0x00400000
+entry_point = 0x005115a9
+guest_root = 'C:\Age of Mythology Extended Edition'
+developer_exe = "original/AoMX.exe"
+windows_version = "10.0.19045"
+guest_size = 0x80000000
+exe_dir = ""
+
+[system]
+memory_mb = 4096
+
+[mods]
+builtin = "none"
+
+[translate]
+listings = "analysis/AoMX.exe"
+
+[controls]
+# Start with the on-screen controls; a physical keyboard can be enabled in settings.
+default_layout = "pad"
+pad = "mapped"
