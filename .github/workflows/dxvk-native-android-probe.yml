@@ -1,0 +1,138 @@
+name: DXVK Native Android D3D11 probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dxvk-native-android-d3d11-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arm64-d3d11:
+    name: Compile pinned D3D11 and SDL3 WSI for Android ARM64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      DXVK_REVISION: 2af99a7fe0e0e6370e5ebaa267459ba4fc639751
+      SDL_REVISION: fa2c02bb6e21974a89ea9824bc53c9932abe5f9c
+      SDL_ARCHIVE_SHA256: d246967187a4f37cc850608dbaf5cff9d1df4d731259903d25539755cdfcc657
+      ANDROID_NDK_VERSION: 27.2.12479018
+      ANDROID_API: "29"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Restore pinned DXVK source
+        id: dxvk-source-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/dxvk-source
+          key: aomee-dxvk-source-${{ env.DXVK_REVISION }}
+      - name: Fetch exact DXVK source and its pinned submodules
+        if: steps.dxvk-source-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/dxvk-source"
+          git -C "$RUNNER_TEMP/dxvk-source" remote add origin https://github.com/doitsujin/dxvk.git
+          git -C "$RUNNER_TEMP/dxvk-source" fetch --filter=blob:none --depth 1 origin "$DXVK_REVISION"
+          git -C "$RUNNER_TEMP/dxvk-source" checkout --quiet --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/dxvk-source" submodule update --init --recursive --depth 1
+      - name: Restore pinned SDL3 source
+        id: sdl-source-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/sdl3-source
+          key: aomee-sdl3-source-${{ env.SDL_REVISION }}-${{ env.SDL_ARCHIVE_SHA256 }}
+      - name: Fetch and verify exact SDL3 source
+        if: steps.sdl-source-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sdl3-source"
+          curl --fail --location --retry 3 --retry-delay 2 \
+            "https://codeload.github.com/libsdl-org/SDL/tar.gz/$SDL_REVISION" \
+            --output "$RUNNER_TEMP/sdl3-source.tar.gz"
+          echo "$SDL_ARCHIVE_SHA256  $RUNNER_TEMP/sdl3-source.tar.gz" | sha256sum --check --status
+          tar -xzf "$RUNNER_TEMP/sdl3-source.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/sdl3-source"
+      - name: Restore Android SDL3 prefix
+        id: sdl-prefix-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/sdl3-android-prefix
+          key: aomee-sdl3-prefix-android-arm64-api29-ndk27-${{ env.SDL_REVISION }}
+      - name: Restore Android NDK compiler objects
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: aomee-dxvk-sccache-android-arm64-api29-ndk27-${{ env.DXVK_REVISION }}-${{ env.SDL_REVISION }}
+      - name: Install Android NDK and native build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build meson pkg-config glslang-tools spirv-tools sccache
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ANDROID_NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+      - name: Build the pinned SDL3 Android dependency
+        if: steps.sdl-prefix-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cmake -S "$RUNNER_TEMP/sdl3-source" -B "$RUNNER_TEMP/sdl3-build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM="android-$ANDROID_API" \
+            -DANDROID_STL=c++_static -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl3-android-prefix" \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_VULKAN=ON
+          cmake --build "$RUNNER_TEMP/sdl3-build" --parallel 4
+          cmake --install "$RUNNER_TEMP/sdl3-build"
+          test -s "$RUNNER_TEMP/sdl3-android-prefix/lib/pkgconfig/sdl3.pc"
+      - name: Configure DXVK Native for Android ARM64 D3D11
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/android-cross.txt" <<EOF
+          [binaries]
+          c = ['sccache', '$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang']
+          cpp = ['sccache', '$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++']
+          ar = '$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar'
+          strip = '$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'
+          pkg-config = 'pkg-config'
+
+          [built-in options]
+          c_link_args = ['-Wl,-z,max-page-size=16384']
+          cpp_link_args = ['-Wl,-z,max-page-size=16384']
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8-a'
+          endian = 'little'
+
+          [properties]
+          pkg_config_libdir = ['$RUNNER_TEMP/sdl3-android-prefix/lib/pkgconfig']
+          EOF
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/sdl3-android-prefix/lib/pkgconfig"
+          meson setup "$RUNNER_TEMP/dxvk-build" "$RUNNER_TEMP/dxvk-source" \
+            --cross-file "$RUNNER_TEMP/android-cross.txt" \
+            --buildtype release --strip \
+            -Denable_dxgi=true -Denable_d3d11=true \
+            -Denable_d3d10=false -Denable_d3d9=false -Denable_d3d8=false \
+            -Dnative_sdl3=enabled -Dnative_sdl2=disabled -Dnative_glfw=disabled \
+            -Dnative_xcb=disabled -Dnative_wayland=disabled
+      - name: Build DXVK Native D3D11 and DXGI
+        run: ninja -C "$RUNNER_TEMP/dxvk-build" --parallel 4
+      - name: Verify ARM64 D3D11 exports and cache hit data
+        run: |
+          set -euo pipefail
+          D3D11_LIB=$(find "$RUNNER_TEMP/dxvk-build" -name 'libdxvk_d3d11.so' -print -quit)
+          DXGI_LIB=$(find "$RUNNER_TEMP/dxvk-build" -name 'libdxvk_dxgi.so' -print -quit)
+          test -s "$D3D11_LIB" && test -s "$DXGI_LIB"
+          readelf -h "$D3D11_LIB" | grep -q 'AArch64'
+          nm -D --defined-only "$D3D11_LIB" | grep -q 'D3D11CreateDevice'
+          sccache --show-stats
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: aomee-dxvk-d3d11-android-arm64-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/dxvk-build/src/d3d11/libdxvk_d3d11.so
+            ${{ runner.temp }}/dxvk-build/src/dxgi/libdxvk_dxgi.so
+          if-no-files-found: error
+          retention-days: 3
