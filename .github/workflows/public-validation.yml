@@ -7,6 +7,8 @@ on:
       - "kit"
       - ".gitmodules"
       - "tools/**"
+      - "game.toml"
+      - "globals.toml"
       - "README.md"
       - ".github/workflows/public-validation.yml"
   pull_request:
@@ -14,6 +16,8 @@ on:
       - "kit"
       - ".gitmodules"
       - "tools/**"
+      - "game.toml"
+      - "globals.toml"
       - "README.md"
       - ".github/workflows/public-validation.yml"
   workflow_dispatch:
@@ -41,6 +45,20 @@ jobs:
         run: |
           python -m venv .ci
           .ci/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements.lock
+      - name: Validate public game configuration without game inputs
+        working-directory: kit
+        run: |
+          .ci/bin/python - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          import game_config
+          cfg = game_config.load(Path(".."))
+          assert cfg["game"]["sha256"] == "0" * 64
+          assert cfg["game"]["entry_point"] == 0x005115A9
+          assert cfg["controls"]["default_layout"] == "pad"
+          print("AoM EE public config parsed; private input identity remains unset.")
+          PY
       - name: Run portable recompiler checks without game inputs
         working-directory: kit
         run: .ci/bin/python tools/test.py
