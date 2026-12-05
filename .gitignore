@@ -1,0 +1,15 @@
+# Game and generated files
+original/
+analysis/
+generated/
+build/
+*.map
+*.pdb
+*.ilk
+*.obj
+*.a
+*.so
+*.apk
+*.aab
+.venv/
+__pycache__/
