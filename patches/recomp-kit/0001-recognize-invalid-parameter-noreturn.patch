@@ -1,0 +1,38 @@
+diff --git a/tools/recomp/tests/test_translate_noreturn.py b/tools/recomp/tests/test_translate_noreturn.py
+index b97e63a..3f169db 100644
+--- a/tools/recomp/tests/test_translate_noreturn.py
++++ b/tools/recomp/tests/test_translate_noreturn.py
+@@ -20 +20,2 @@ HALT, FN = 0x00401000, 0x00401100
+-@pytest.mark.parametrize("name", ["ExitProcess", "ExitThread", "FatalExit", "FatalAppExitA"])
++@pytest.mark.parametrize("name", ["ExitProcess", "ExitThread", "FatalExit", "FatalAppExitA",
++                                   "_invalid_parameter_noinfo_noreturn"])
+@@ -46,0 +48,10 @@ def test_imports_that_can_return_keep_their_successor(name):
++def test_xgetbv_is_an_explicit_trap_when_guest_cpuid_disables_osxsave():
++    tr = T.Translator(NoImage(), {FN}, Opts())
++    fn = T.Function(FN, "feature_probe", 3, T.parse_listing_text("00401100  XGETBV\n"))
++    fn.measure(NoImage())
++    tr.prepare(fn)
++    text = "\n".join(tr.translate(fn))
++    assert "recomp_unmodelled(c, 0x401100u); return;" in text
++    assert tr.unmodelled == [(FN, "XGETBV: guest CPUID does not advertise OSXSAVE")]
++
++
+diff --git a/tools/recomp/translate.py b/tools/recomp/translate.py
+index d623b7a..9c6ea2f 100644
+--- a/tools/recomp/translate.py
++++ b/tools/recomp/translate.py
+@@ -2095 +2095,2 @@ NORETURN_IMPORTS = frozenset(("RaiseException", "ExitProcess", "TerminateProcess
+-                              "ExitThread", "FatalAppExitA", "FatalExit", "_CxxThrowException"))
++                              "ExitThread", "FatalAppExitA", "FatalExit",
++                              "_CxxThrowException", "_invalid_parameter_noinfo_noreturn"))
+@@ -2109 +2110,2 @@ def noreturn_import(ins, iat_names):
+-    exits = {"ExitProcess", "ExitThread", "FatalAppExitA", "FatalExit", "_CxxThrowException"}
++    exits = {"ExitProcess", "ExitThread", "FatalAppExitA", "FatalExit",
++             "_CxxThrowException", "_invalid_parameter_noinfo_noreturn"}
+@@ -5010,0 +5013,6 @@ class Translator(object):
++        if m == "XGETBV":
++            # This runtime's guest CPUID never advertises OSXSAVE. Executing
++            # XGETBV would therefore be an invalid guest instruction; keep a
++            # named trap here instead of borrowing ARM host CPU state.
++            self.unmodelled.append((ins.addr, "XGETBV: guest CPUID does not advertise OSXSAVE"))
++            return ["recomp_unmodelled(c, %s); return;" % hexlit(ins.addr)]
