@@ -54,11 +54,11 @@ jobs:
         run: |
           for patch in ../patches/recomp-kit/*.patch; do
             if [[ "$patch" == *0011-android-in-place-game-storage.patch ]]; then
-              git apply --3way --check "$patch"
-              git apply --3way "$patch"
+              git apply --3way --index --check "$patch"
+              git apply --3way --index "$patch"
             else
-              git apply --unidiff-zero --ignore-whitespace --check "$patch"
-              git apply --unidiff-zero --ignore-whitespace "$patch"
+              git apply --index --unidiff-zero --ignore-whitespace --check "$patch"
+              git apply --index --unidiff-zero --ignore-whitespace "$patch"
             fi
           done
       - name: Validate public game configuration without game inputs
@@ -127,11 +127,11 @@ jobs:
           set -euo pipefail
           for patch in patches/recomp-kit/*.patch; do
             if [[ "$patch" == *0011-android-in-place-game-storage.patch ]]; then
-              git -C kit apply --3way --check "../$patch"
-              git -C kit apply --3way "../$patch"
+              git -C kit apply --3way --index --check "../$patch"
+              git -C kit apply --3way --index "../$patch"
             else
-              git -C kit apply --unidiff-zero --ignore-whitespace --check "../$patch"
-              git -C kit apply --unidiff-zero --ignore-whitespace "../$patch"
+              git -C kit apply --index --unidiff-zero --ignore-whitespace --check "../$patch"
+              git -C kit apply --index --unidiff-zero --ignore-whitespace "../$patch"
             fi
           done
       - name: Identify native compiler cache inputs
@@ -177,11 +177,11 @@ jobs:
           set -euo pipefail
           for patch in patches/recomp-kit/*.patch; do
             if [[ "$patch" == *0011-android-in-place-game-storage.patch ]]; then
-              git -C kit apply --3way --check "../$patch"
-              git -C kit apply --3way "../$patch"
+              git -C kit apply --3way --index --check "../$patch"
+              git -C kit apply --3way --index "../$patch"
             else
-              git -C kit apply --unidiff-zero --ignore-whitespace --check "../$patch"
-              git -C kit apply --unidiff-zero --ignore-whitespace "../$patch"
+              git -C kit apply --index --unidiff-zero --ignore-whitespace --check "../$patch"
+              git -C kit apply --index --unidiff-zero --ignore-whitespace "../$patch"
             fi
           done
       - name: Identify exact kit/toolchain inputs
