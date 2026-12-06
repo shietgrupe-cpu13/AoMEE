@@ -1,0 +1,116 @@
+diff --git a/dx/tests/d3d9_device_tests.cpp b/dx/tests/d3d9_device_tests.cpp
+index 0d1cff7..a81cbe3 100644
+--- a/dx/tests/d3d9_device_tests.cpp
++++ b/dx/tests/d3d9_device_tests.cpp
+@@ -11,6 +11,7 @@
+ #include "../../runtime/win32.h"
+ #include "guest_abi.h"
+ #include <array>
++#include <chrono>
+ 
+ #define CHECK(x)                                                                                   \
+     do {                                                                                           \
+@@ -26,6 +27,22 @@ static uint32_t gpu_draws;
+ static uint32_t shader_announcements;
+ static bool announced_pixel;
+ static HostD9Draw captured;
++static std::chrono::steady_clock::time_point g_test_start;
++static void trace_elapsed(const char *phase) {
++    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                        std::chrono::steady_clock::now() - g_test_start)
++                        .count();
++    std::fprintf(stderr, "d3d9_device_tests: %lld ms: %s\n", static_cast<long long>(ms), phase);
++    std::fflush(stderr);
++}
++static void trace_instancing(const char *phase, uint32_t stream, uint32_t divisor) {
++    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                        std::chrono::steady_clock::now() - g_test_start)
++                        .count();
++    std::fprintf(stderr, "d3d9_device_tests: %lld ms: instancing stream=%u divisor=%u %s\n",
++                 static_cast<long long>(ms), stream, divisor, phase);
++    std::fflush(stderr);
++}
+ extern "C" int host_d9_active() {
+     return gpu_capture ? 1 : 0;
+ }
+@@ -244,8 +261,7 @@ static uint32_t buffer(uint32_t dev, const void *data, uint32_t bytes, bool inde
+     return view;
+ }
+ static void instancing(uint32_t stream, uint32_t divisor) {
+-    std::fprintf(stderr, "d3d9_device_tests: instancing stream=%u divisor=%u begin\n", stream, divisor);
+-    std::fflush(stderr);
++    trace_instancing("begin", stream, divisor);
+     const uint32_t dev = device(), color_stream = stream == 7 ? 6 : 7;
+     const float vertices[6][4] = {{-1, 1, 0.5f, 1}, {0, 1, 0.5f, 1},  {-1, -1, 0.5f, 1},
+                                   {0, 1, 0.5f, 1},  {0, -1, 0.5f, 1}, {-1, -1, 0.5f, 1}};
+@@ -339,14 +355,14 @@ static void instancing(uint32_t stream, uint32_t divisor) {
+     gpu_capture = true;
+     CHECK(call_method(dev, 82, {4, 0, 0, 6, 0, 2}) == 0);
+     gpu_capture = false;
+-    std::fprintf(stderr, "d3d9_device_tests: captured instanced draw\n");
+-    std::fflush(stderr);
++    trace_instancing("captured GPU draw", stream, divisor);
+     CHECK(gpu_draws == before + 1 && captured.instance_count == 2 * divisor);
+     CHECK(captured.stream[stream].frequency == (HOST_D9_STREAM_INSTANCE | divisor));
+     CHECK(captured.stream[color_stream].frequency == (HOST_D9_STREAM_INSTANCE | 1));
+     CHECK(call_method(dev, 43, {0, 0, 1, 0xff000000, 0x3f800000, 0}) == 0);
+     CHECK(call_method(dev, 100, {0, vb, 0, 0xffffffffu}) == 0);
+     CHECK(call_method(dev, 82, {4, 0x7fffffffu, 0, 6, 0, 2}) == 0);
++    trace_instancing("overflow draw returned", stream, divisor);
+     std::memcpy(&left, surface.data + 2 * surface.pitch + 1 * 4, 4);
+     CHECK((left & 0xffffff) == 0); // Overflowing vertex offsets cannot escape a buffer.
+     for (uint32_t view : {target, dev, declaration, vb, ib, offsets_vb, colors_vb})
+@@ -497,6 +513,8 @@ static void fixed_function() {
+ }
+ 
+ int main() {
++    g_test_start = std::chrono::steady_clock::now();
++    trace_elapsed("test start");
+     mem_init();
+     imports_init();
+     dx_register_shims();
+@@ -504,30 +522,34 @@ int main() {
+     g_stack_top = STACK_TOP - 0x1000;
+     g_scratch = heap_alloc(0x4000, true);
+     cpu_reset();
++    trace_elapsed("before Direct3DCreate9");
+     factory = call_shim(tramp("d3d9.dll", "Direct3DCreate9"), {32});
+-    std::fprintf(stderr, "d3d9_device_tests: shader contracts\n"); std::fflush(stderr);
++    trace_elapsed("after Direct3DCreate9");
++    trace_elapsed("before shader contracts");
+     shader_contracts();
+-    std::fprintf(stderr, "d3d9_device_tests: shader creation\n"); std::fflush(stderr);
++    trace_elapsed("after shader contracts");
+     shader_creation_seam();
+-    std::fprintf(stderr, "d3d9_device_tests: lifetime\n"); std::fflush(stderr);
++    trace_elapsed("after shader creation");
+     lifetime();
+-    std::fprintf(stderr, "d3d9_device_tests: invalid programs\n"); std::fflush(stderr);
++    trace_elapsed("after lifetime");
+     invalid_programs();
+-    std::fprintf(stderr, "d3d9_device_tests: shader features\n"); std::fflush(stderr);
++    trace_elapsed("after invalid programs");
+     shader_features();
+-    std::fprintf(stderr, "d3d9_device_tests: fpu reset\n"); std::fflush(stderr);
++    trace_elapsed("after shader features");
+     fpu_reset();
+-    std::fprintf(stderr, "d3d9_device_tests: getters and limits\n"); std::fflush(stderr);
++    trace_elapsed("after fpu reset");
+     getters_and_limits();
+-    std::fprintf(stderr, "d3d9_device_tests: resources\n"); std::fflush(stderr);
++    trace_elapsed("after getters and limits");
+     resource_lifetime();
+-    std::fprintf(stderr, "d3d9_device_tests: buffer staging\n"); std::fflush(stderr);
++    trace_elapsed("after resource lifetime");
+     buffer_staging();
+-    std::fprintf(stderr, "d3d9_device_tests: fixed function\n"); std::fflush(stderr);
++    trace_elapsed("after buffer staging");
+     fixed_function();
++    trace_elapsed("after fixed function");
+     for (uint32_t stream = 1; stream < 8; ++stream)
+         for (uint32_t divisor : {1u, 2u})
+             instancing(stream, divisor);
++    trace_elapsed("all instancing cases returned");
+     call_method(factory, 2);
+     std::printf("D3D9 device: %d checks, %d failures\n", g_checks, g_failures);
+     return g_failures ? 1 : 0;

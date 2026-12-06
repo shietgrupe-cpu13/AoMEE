@@ -49,13 +49,13 @@ jobs:
         run: |
           python -m venv .ci
           .ci/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements.lock
-      - name: Apply AoM no-return import recognition patch
+      - name: Apply reviewed recomp-kit patches
         working-directory: kit
         run: |
-          git apply --unidiff-zero --ignore-whitespace --check \
-            ../patches/recomp-kit/0001-recognize-invalid-parameter-noreturn.patch
-          git apply --unidiff-zero --ignore-whitespace \
-            ../patches/recomp-kit/0001-recognize-invalid-parameter-noreturn.patch
+          for patch in ../patches/recomp-kit/*.patch; do
+            git apply --unidiff-zero --ignore-whitespace --check "$patch"
+            git apply --unidiff-zero --ignore-whitespace "$patch"
+          done
       - name: Validate public game configuration without game inputs
         working-directory: kit
         run: |
@@ -74,6 +74,62 @@ jobs:
         working-directory: kit
         run: .ci/bin/python tools/test.py
 
+  native-dx11-regression:
+    name: Native runtime regression suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld build-essential pkg-config glslc \
+            libasound2-dev libpulse-dev libaudio-dev libjack-dev libsndio-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev \
+            libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev libdbus-1-dev \
+            libibus-1.0-dev libudev-dev libpipewire-0.3-dev libwayland-dev \
+            libdecor-0-dev liburing-dev mesa-vulkan-drivers xvfb
+      - name: Restore pinned build dependencies
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            kit/build/cmake/linux-stub/_deps
+            kit/build/cmake/linux-stub/ffmpeg-prefix/src/ffmpeg
+            kit/build/cmake/linux-stub/ffmpeg-prefix/src/ffmpeg-build
+          key: aomee-linux-native-deps-${{ hashFiles('kit/CMakeLists.txt', 'kit/cmake/**', 'kit/tools/requirements-build.lock') }}
+      - name: Restore Python dependency downloads
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .cache/pip
+          key: aomee-linux-native-pip-${{ hashFiles('kit/tools/requirements-build.lock') }}
+      - name: Install pinned build tools
+        working-directory: kit
+        env:
+          PIP_CACHE_DIR: ${{ github.workspace }}/.cache/pip
+        run: |
+          python -m venv .ci
+          .ci/bin/python -m pip install --require-hashes --only-binary=:all: -r tools/requirements-build.lock
+          echo "$PWD/.ci/bin" >> "$GITHUB_PATH"
+      - name: Apply reviewed recomp-kit patches
+        run: |
+          set -euo pipefail
+          for patch in patches/recomp-kit/*.patch; do
+            git -C kit apply --unidiff-zero --ignore-whitespace --check "../$patch"
+            git -C kit apply --unidiff-zero --ignore-whitespace "../$patch"
+          done
+      - name: Run native runtime regression suites
+        working-directory: kit
+        env:
+          SDL_VIDEODRIVER: dummy
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: .ci/bin/python tools/test.py --native --preset linux-stub --jobs 4 --exclude-native-test '^d3d9_'
+
   android-arm64-stub:
     name: Android ARM64 native stub build
     runs-on: ubuntu-24.04
@@ -85,11 +141,20 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
+      - name: Apply reviewed recomp-kit patches
+        run: |
+          set -euo pipefail
+          for patch in patches/recomp-kit/*.patch; do
+            git -C kit apply --unidiff-zero --ignore-whitespace --check "../$patch"
+            git -C kit apply --unidiff-zero --ignore-whitespace "../$patch"
+          done
       - name: Identify exact kit/toolchain inputs
         id: identity
         shell: bash
         run: |
           echo "kit_sha=$(git -C kit rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          patch_sha=$(cat patches/recomp-kit/*.patch | sha256sum | cut -d ' ' -f 1)
+          echo "patch_sha=$patch_sha" >> "$GITHUB_OUTPUT"
       - name: Restore Python dependency downloads
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
@@ -115,7 +180,9 @@ jobs:
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: .cache/sccache
-          key: aomee-sccache-linux-${{ steps.identity.outputs.kit_sha }}-ndk27.2-api29-arm64-release-videoon
+          key: aomee-sccache-linux-${{ steps.identity.outputs.kit_sha }}-${{ steps.identity.outputs.patch_sha }}-ndk27.2-api29-arm64-release-videoon
+          restore-keys: |
+            aomee-sccache-linux-${{ steps.identity.outputs.kit_sha }}-ndk27.2-api29-arm64-release-videoon
       - name: Install sccache and pinned Android NDK
         run: |
           sudo apt-get update -qq
