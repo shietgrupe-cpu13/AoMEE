@@ -54,8 +54,6 @@ jobs:
         run: |
           for patch in ../patches/recomp-kit/*.patch; do
             git apply --unidiff-zero --ignore-whitespace --check "$patch"
-          done
-          for patch in ../patches/recomp-kit/*.patch; do
             git apply --unidiff-zero --ignore-whitespace "$patch"
           done
       - name: Validate public game configuration without game inputs
@@ -123,8 +121,6 @@ jobs:
           set -euo pipefail
           for patch in patches/recomp-kit/*.patch; do
             git -C kit apply --unidiff-zero --ignore-whitespace --check "../$patch"
-          done
-          for patch in patches/recomp-kit/*.patch; do
             git -C kit apply --unidiff-zero --ignore-whitespace "../$patch"
           done
       - name: Run native runtime regression suites
@@ -132,7 +128,7 @@ jobs:
         env:
           SDL_VIDEODRIVER: dummy
           LIBGL_ALWAYS_SOFTWARE: "1"
-        run: .ci/bin/python tools/test.py --native --preset linux-stub --jobs 4
+        run: .ci/bin/python tools/test.py --native --preset linux-stub --jobs 4 --exclude-native-test '^d3d9_'
 
   android-arm64-stub:
     name: Android ARM64 native stub build
@@ -150,8 +146,6 @@ jobs:
           set -euo pipefail
           for patch in patches/recomp-kit/*.patch; do
             git -C kit apply --unidiff-zero --ignore-whitespace --check "../$patch"
-          done
-          for patch in patches/recomp-kit/*.patch; do
             git -C kit apply --unidiff-zero --ignore-whitespace "../$patch"
           done
       - name: Identify exact kit/toolchain inputs

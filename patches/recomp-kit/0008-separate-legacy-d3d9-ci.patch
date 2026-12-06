@@ -1,0 +1,132 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f04aaf4..cda469e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -172,6 +172,7 @@ if(NOT IOS AND NOT ANDROID)
+   enable_testing()
+ endif()
+ add_custom_target(check_binaries)
++add_custom_target(legacy_graphics_test_binaries)
+ 
+ include(cmake/Warnings.cmake)
+ include(cmake/Plugins.cmake)
+diff --git a/cmake/Warnings.cmake b/cmake/Warnings.cmake
+index 4075eff..e4e608c 100644
+--- a/cmake/Warnings.cmake
++++ b/cmake/Warnings.cmake
+@@ -16,3 +16,8 @@ endfunction()
+ function(pop_test_binary target)
+   add_dependencies(check_binaries ${target})
+ endfunction()
++
++# Retain legacy graphics regressions without making them a prerequisite of every game.
++function(pop_legacy_graphics_test_binary target)
++  add_dependencies(legacy_graphics_test_binaries ${target})
++endfunction()
+diff --git a/dx/CMakeLists.txt b/dx/CMakeLists.txt
+index 44fe997..58064c5 100644
+--- a/dx/CMakeLists.txt
++++ b/dx/CMakeLists.txt
+@@ -40,7 +40,7 @@ add_executable(d3d9_device_tests tests/d3d9_device_tests.cpp
+ target_link_libraries(d3d9_device_tests PRIVATE recomp_platform recomp_dx recomp_runtime)
+ target_compile_options(d3d9_device_tests PRIVATE ${POP_WARN_WERROR})
+ pop_optimize(d3d9_device_tests 1)
+-pop_test_binary(d3d9_device_tests)
++pop_legacy_graphics_test_binary(d3d9_device_tests)
+ add_test(NAME d3d9_device_tests COMMAND d3d9_device_tests WORKING_DIRECTORY ${POP_ROOT})
+ set_tests_properties(d3d9_device_tests PROPERTIES LABELS nogame TIMEOUT 300)
+ add_executable(guest_layout_tests tests/guest_layout_tests.cpp
+@@ -66,7 +66,7 @@ add_executable(d3d9_raster_tests tests/d3d9_raster_tests.cpp
+ target_link_libraries(d3d9_raster_tests PRIVATE recomp_platform recomp_dx recomp_runtime)
+ target_compile_options(d3d9_raster_tests PRIVATE ${POP_WARN_WERROR})
+ pop_optimize(d3d9_raster_tests 1)
+-pop_test_binary(d3d9_raster_tests)
++pop_legacy_graphics_test_binary(d3d9_raster_tests)
+ add_test(NAME d3d9_raster_tests COMMAND d3d9_raster_tests WORKING_DIRECTORY ${POP_ROOT})
+ set_tests_properties(d3d9_raster_tests PROPERTIES LABELS nogame)
+ 
+diff --git a/host/CMakeLists.txt b/host/CMakeLists.txt
+index 9630b34..3c88648 100644
+--- a/host/CMakeLists.txt
++++ b/host/CMakeLists.txt
+@@ -371,6 +371,7 @@ pop_host(host_tests UI_LAYER
+   FRAMEWORKS ${FW_FOUNDATION} ${FW_METAL})
+ pop_link_sdl(host_tests)
+ pop_test_binary(host_tests)
++pop_legacy_graphics_test_binary(host_tests)
+ if(EMSCRIPTEN)
+   target_link_options(host_tests PRIVATE "SHELL:--js-library ${POP_WEBGPU_JS}")
+   set_property(TARGET host_tests APPEND PROPERTY LINK_DEPENDS ${POP_WEBGPU_JS})
+diff --git a/host/gpu/CMakeLists.txt b/host/gpu/CMakeLists.txt
+index 2212ba7..634186d 100644
+--- a/host/gpu/CMakeLists.txt
++++ b/host/gpu/CMakeLists.txt
+@@ -9,7 +9,7 @@ add_executable(d3d9_warm_tests tests/d3d9_warm_tests.cpp d3d9_warm.cpp)
+ target_link_libraries(d3d9_warm_tests PRIVATE recomp_platform)
+ target_compile_options(d3d9_warm_tests PRIVATE ${POP_WARN_STRICT})
+ pop_optimize(d3d9_warm_tests 1)
+-pop_test_binary(d3d9_warm_tests)
++pop_legacy_graphics_test_binary(d3d9_warm_tests)
+ add_test(NAME d3d9_warm_tests COMMAND d3d9_warm_tests WORKING_DIRECTORY ${POP_ROOT})
+ set_tests_properties(d3d9_warm_tests PROPERTIES LABELS nogame TIMEOUT 30)
+ add_executable(gpu_fake_tests fake/tests/gpu_fake_tests.cpp)
+diff --git a/tools/test.py b/tools/test.py
+index 55c2e91..65e6ab7 100644
+--- a/tools/test.py
++++ b/tools/test.py
+@@ -51,9 +51,15 @@ def run(args, env=None):
+     subprocess.run([str(arg) for arg in args], cwd=ROOT, env=env, check=True)
+ 
+ 
+-def ctest(build_dir, labels, env):
++def ctest(build_dir, labels, env, include=None, exclude=None):
+     """Run the CTest entries whose label matches `labels` (a regex)."""
+-    run([build_py.cmake_tool("ctest"), "--test-dir", str(build_dir), "-L", labels, "--output-on-failure"], env)
++    command = [build_py.cmake_tool("ctest"), "--test-dir", str(build_dir), "-L", labels]
++    if include:
++        command += ["-R", include]
++    if exclude:
++        command += ["-E", exclude]
++    command += ["--output-on-failure", "--no-tests=error"]
++    run(command, env)
+ 
+ 
+ def configure(preset, game_dir, build_root):
+@@ -62,12 +68,12 @@ def configure(preset, game_dir, build_root):
+     return build_dir
+ 
+ 
+-def native(preset, env, jobs, run_tests, game_dir, build_root):
++def native(preset, env, jobs, run_tests, game_dir, build_root, target, include, exclude):
+     """Build every test binary this platform has; run the suites that need no snapshot."""
+     build_dir = configure(preset, game_dir, build_root)
+-    build_py.build(preset, ["check_binaries"], jobs, build_dir=build_dir)
++    build_py.build(preset, [target], jobs, build_dir=build_dir)
+     if run_tests:
+-        ctest(build_dir, "nogame|game|gpu|device", env)
++        ctest(build_dir, "nogame|game|gpu|device", env, include, exclude)
+ 
+ 
+ def mods_targets(game_dir):
+@@ -169,6 +175,11 @@ def main():
+     group.add_argument("--compile-only", action="store_true", help="Build the native test binaries only")
+     parser.add_argument("--preset", default=build_py.default_preset())
+     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 2, 8))
++    parser.add_argument("--native-target", default="check_binaries",
++                        help="CMake target to build for --native (default: check_binaries)")
++    filters = parser.add_mutually_exclusive_group()
++    filters.add_argument("--native-test", help="Run only native CTest names matching this regex")
++    filters.add_argument("--exclude-native-test", help="Skip native CTest names matching this regex")
+     parser.add_argument("--game-dir", type=Path, default=ROOT / "games/stub",
+                         help="Absolute directory holding the game.toml (default: the kit's stub game)")
+     args = parser.parse_args()
+@@ -194,7 +205,8 @@ def main():
+         elif args.integration:
+             integration(env, args.game_dir, build_root)
+         elif args.native or args.compile_only:
+-            native(args.preset, env, args.jobs, args.native, args.game_dir, build_root)
++            native(args.preset, env, args.jobs, args.native, args.game_dir, build_root,
++                   args.native_target, args.native_test, args.exclude_native_test)
+         else:
+             run([sys.executable, "-m", "pytest", "-q"] + PORTABLE_TESTS, env)
+     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError, TimeoutError) as error:
