@@ -1,11 +1,12 @@
 diff --git a/tools/recomp/tests/test_translate_noreturn.py b/tools/recomp/tests/test_translate_noreturn.py
-index b97e63a..d08e168 100644
+index b97e63a..d15d288 100644
 --- a/tools/recomp/tests/test_translate_noreturn.py
 +++ b/tools/recomp/tests/test_translate_noreturn.py
-@@ -20 +20,2 @@ HALT, FN = 0x00401000, 0x00401100
+@@ -20 +20,3 @@ HALT, FN = 0x00401000, 0x00401100
 -@pytest.mark.parametrize("name", ["ExitProcess", "ExitThread", "FatalExit", "FatalAppExitA"])
 +@pytest.mark.parametrize("name", ["ExitProcess", "ExitThread", "FatalExit", "FatalAppExitA",
-+                                   "_invalid_parameter_noinfo_noreturn"])
++                                   "_invalid_parameter_noinfo_noreturn",
++                                   "exit"])
 @@ -46,0 +48,18 @@ def test_imports_that_can_return_keep_their_successor(name):
 +def test_scrt_fastfail_does_not_return_even_with_a_fallback_ret():
 +    helper = T.Function(HALT, "___scrt_fastfail", 1,
@@ -26,18 +27,19 @@ index b97e63a..d08e168 100644
 +
 +
 diff --git a/tools/recomp/translate.py b/tools/recomp/translate.py
-index d623b7a..3243cae 100644
+index d623b7a..af652d8 100644
 --- a/tools/recomp/translate.py
 +++ b/tools/recomp/translate.py
-@@ -2095 +2095,3 @@ NORETURN_IMPORTS = frozenset(("RaiseException", "ExitProcess", "TerminateProcess
+@@ -2095 +2095,4 @@ NORETURN_IMPORTS = frozenset(("RaiseException", "ExitProcess", "TerminateProcess
 -                              "ExitThread", "FatalAppExitA", "FatalExit", "_CxxThrowException"))
 +                              "ExitThread", "FatalAppExitA", "FatalExit",
-+                              "_CxxThrowException", "_invalid_parameter_noinfo_noreturn"))
++                              "_CxxThrowException", "_invalid_parameter_noinfo_noreturn",
++                              "exit"))
 +NORETURN_FUNCTIONS = frozenset(("___scrt_fastfail",))
 @@ -2109 +2111,2 @@ def noreturn_import(ins, iat_names):
 -    exits = {"ExitProcess", "ExitThread", "FatalAppExitA", "FatalExit", "_CxxThrowException"}
 +    exits = {"ExitProcess", "ExitThread", "FatalAppExitA", "FatalExit",
-+             "_CxxThrowException", "_invalid_parameter_noinfo_noreturn"}
++             "_CxxThrowException", "_invalid_parameter_noinfo_noreturn", "exit"}
 @@ -2136 +2139,2 @@ def noreturn_callees_from(parsed, iat_names, image=None):
 -               if any(i.mnem == "RET" for i in fn.insns) and not ends_process(fn)}
 +               if (any(i.mnem == "RET" for i in fn.insns) and not ends_process(fn)
