@@ -26,6 +26,20 @@ listings = "analysis/AoMX.exe"
 animation_counter = 0
 volatile_reads = []
 
+[hooks]
+# Optional recomp-kit integration points remain disabled until AoM-specific
+# native call paths and guest globals are mapped.
+frame_clock_begin = 0
+frame_clock_wait = 0
+frame_clock_wait_clamp = 0
+frame_clock_clamp_deadline = 0
+frame_clock_wait_deadline = 0
+cursor_surface_ptrs = [0, 0]
+mouse_vtable = 0
+mouse_device_ptr = 0
+mouse_device_right = 0
+camera = 0
+
 [controls]
 # Start with the on-screen controls; a physical keyboard can be enabled in settings.
 default_layout = "pad"

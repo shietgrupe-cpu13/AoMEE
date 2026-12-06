@@ -1,0 +1,29 @@
+diff --git a/tools/build.py b/tools/build.py
+index 1a18c16..f6bb288 100644
+--- a/tools/build.py
++++ b/tools/build.py
+@@ -417 +417,3 @@ def parse_args(argv, system=None):
+-    parser.add_argument("--regenerate", action="store_true", help="Regenerate and compile translated C")
++    parser.add_argument("--regenerate", action="store_true", help="Regenerate translated C before building")
++    parser.add_argument("--translate-only", action="store_true",
++                        help="Regenerate and atomically publish translated C without configuring or compiling")
+@@ -450,0 +453,2 @@ def parse_args(argv, system=None):
++    if args.translate_only and (not args.regenerate or args.stub or args.target not in NEEDS_GEN):
++        parser.error("--translate-only requires --regenerate and a non-stub target that uses generated code")
+@@ -497,0 +502,3 @@ def main():
++            if args.translate_only:
++                print("Translation published; native configure and compile skipped.")
++                return
+diff --git a/tools/tests/test_build.py b/tools/tests/test_build.py
+index c292690..82bcd52 100644
+--- a/tools/tests/test_build.py
++++ b/tools/tests/test_build.py
+@@ -108,0 +109,8 @@ def test_android_target_selects_the_ndk_preset(system):
++def test_translate_only_requires_an_explicit_regenerated_game_build():
++    args, _ = build.parse_args(["--target", "android", "--regenerate", "--translate-only"])
++    assert args.translate_only
++    assert args.regenerate
++    with pytest.raises(SystemExit, match="2"):
++        build.parse_args(["--target", "android", "--translate-only"])
++
++
