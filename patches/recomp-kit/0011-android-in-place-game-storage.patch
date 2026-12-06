@@ -1,0 +1,1032 @@
+diff --git a/host/game_path.cpp b/host/game_path.cpp
+index 7e5fd4b..e54123a 100644
+--- a/host/game_path.cpp
++++ b/host/game_path.cpp
+@@ -46,6 +46,25 @@ GamePath game_path_resolve(const char *flag, const char *data_root) {
+     // A mobile host owns its data location. Missing files must not fall back
+     // to a developer path baked into a build made on another machine.
+     if (data_root) {
++        // Android can read a supported installation from its shared-storage
++        // path. The launcher writes this exact executable path after the
++        // player validates the folder; keep old app-private installs readable
++        // as a migration fallback.
++        if (FILE *f = fopen(saved_file().c_str(), "rb")) {
++            char line[4096] = {0};
++            if (fgets(line, sizeof line, f)) {
++                std::string saved(line);
++                while (!saved.empty() && (saved.back() == '\n' || saved.back() == '\r'))
++                    saved.pop_back();
++                if (!saved.empty() && game_path_is_supported(saved, nullptr)) {
++                    g.exe = saved;
++                    g.source = GamePathSource::Saved;
++                }
++            }
++            fclose(f);
++            if (!g.exe.empty())
++                return g;
++        }
+         const std::string candidate =
+             std::string(data_root) + "/game/" +
+             (std::string(RECOMP_EXE_DIR).empty() ? "" : RECOMP_EXE_DIR "/") + RECOMP_EXECUTABLE;
+diff --git a/host/launcher/launcher.cpp b/host/launcher/launcher.cpp
+index f7c7363..21417f4 100644
+--- a/host/launcher/launcher.cpp
++++ b/host/launcher/launcher.cpp
+@@ -193,18 +193,31 @@ const char *state_name(State s) {
+     return "?";
+ }
+ 
+-Status check(const Spec &spec, const std::string &root_in, const std::string &cache_file) {
++Status check(const Spec &spec, const std::string &root_in, const std::string &cache_file,
++             CheckProgressFn progress) {
+     Status s;
+     const std::string root = normalize(root_in);
++    const size_t total_steps = spec.required_dirs.size() + 2;
++    auto report = [&](size_t steps_done, const std::string &current, uint64_t bytes_done = 0,
++                      uint64_t bytes_total = 0) {
++        if (progress)
++            progress({steps_done, total_steps, bytes_done, bytes_total, current});
++    };
++    report(0, "Finding " + spec.executable);
+     const std::string exe = root.empty() ? "" : executable_at(spec, root);
+-    if (exe.empty())
++    if (exe.empty()) {
++        report(total_steps, spec.executable + " not found");
+         return s;
++    }
+     s.root = root;
+     s.exe = exe;
++    size_t steps_done = 1;
++    report(steps_done, "Found " + spec.executable);
+     for (const std::string &dir : spec.required_dirs) {
+         const std::string name = find_name(root, dir);
+         if (name.empty() || !is_dir(join(root, name)))
+             s.missing.push_back(dir);
++        report(++steps_done, "Checking " + dir);
+     }
+     OsStat st{};
+     os_stat(s.exe.c_str(), &st);
+@@ -224,7 +237,9 @@ Status check(const Spec &spec, const std::string &root_in, const std::string &ca
+                 digest = line.substr(key.size() + 1);
+     }
+     if (digest.empty()) {
+-        digest = sha256_file(s.exe);
++        digest = sha256_file(s.exe, [&](uint64_t done, uint64_t total) {
++            report(steps_done, "Verifying " + spec.executable, done, total);
++        });
+         if (!cache_file.empty() && !digest.empty()) {
+             std::string kept;
+             std::istringstream lines(read_text(cache_file));
+@@ -235,6 +250,7 @@ Status check(const Spec &spec, const std::string &root_in, const std::string &ca
+             write_text(cache_file, kept + key + "\t" + digest + "\n");
+         }
+     }
++    report(total_steps, "Validation complete");
+     s.digest = digest;
+     if (digest != spec.sha256)
+         s.state = State::WrongVersion;
+@@ -392,12 +408,18 @@ struct Sha256 {
+ };
+ } // namespace
+ 
+-std::string sha256_file(const std::string &path) {
++std::string sha256_file(const std::string &path,
++                        const std::function<void(uint64_t, uint64_t)> &progress) {
+     const int fd = os_fd_open(path.c_str(), OS_O_RDONLY);
+     if (fd < 0)
+         return "";
++    OsStat st{};
++    const uint64_t total = os_stat(path.c_str(), &st) == 0 ? st.size : 0;
+     Sha256 sha;
+-    std::vector<uint8_t> buf(1 << 20);
++    std::vector<uint8_t> buf(128 << 10);
++    uint64_t done = 0;
++    if (progress)
++        progress(0, total);
+     for (;;) {
+         const int64_t n = os_fd_read(fd, buf.data(), buf.size());
+         if (n < 0) {
+@@ -407,6 +429,9 @@ std::string sha256_file(const std::string &path) {
+         if (n == 0)
+             break;
+         sha.update(buf.data(), size_t(n));
++        done += uint64_t(n);
++        if (progress)
++            progress(done, total);
+     }
+     os_fd_close(fd);
+     return sha.hex();
+diff --git a/host/launcher/launcher.h b/host/launcher/launcher.h
+index 9bb226f..0b6e8a6 100644
+--- a/host/launcher/launcher.h
++++ b/host/launcher/launcher.h
+@@ -31,6 +31,13 @@ struct Status {
+     std::vector<std::string> missing; // required folders not present
+ };
+ 
++struct CheckProgress {
++    size_t steps_done = 0, steps_total = 0;
++    uint64_t bytes_done = 0, bytes_total = 0;
++    std::string current;
++};
++using CheckProgressFn = std::function<void(const CheckProgress &)>;
++
+ // The folder holding spec.executable: `path` itself, or a folder up to two
+ // levels below it. `path` may also name the executable. Names are compared
+ // without case. "" when there is none.
+@@ -40,7 +47,8 @@ std::string find_root(const Spec &spec, const std::string &path);
+ // an import, or `cache_file` (size, mtime and digest of an install played in
+ // place, written here after a full hash), spares hashing the executable again.
+ // `cache_file` may be "".
+-Status check(const Spec &spec, const std::string &root, const std::string &cache_file = "");
++Status check(const Spec &spec, const std::string &root, const std::string &cache_file = "",
++             CheckProgressFn progress = {});
+ 
+ // The name of an entry as it exists in `dir`, found without case; "" if none.
+ std::string find_name(const std::string &dir, const std::string &name);
+@@ -51,7 +59,8 @@ bool excluded(const std::string &relative, const std::vector<std::string> &patte
+ bool wildcard_match(const char *pattern, const char *name);
+ 
+ // SHA-256 of a file as lowercase hex; "" when unreadable.
+-std::string sha256_file(const std::string &path);
++std::string sha256_file(const std::string &path,
++                        const std::function<void(uint64_t, uint64_t)> &progress = {});
+ 
+ // ---------------------------------------------------------------------------
+ // Import
+diff --git a/host/launcher/launcher_platform_android.cpp b/host/launcher/launcher_platform_android.cpp
+index 5eb64d9..0e46ef4 100644
+--- a/host/launcher/launcher_platform_android.cpp
++++ b/host/launcher/launcher_platform_android.cpp
+@@ -1,7 +1,6 @@
+-// launcher_platform_android.cpp - the launcher's platform on Android: the
+-// system folder and document pickers through RecompActivity, content URIs read
+-// as descriptors, imports into the app's external files folder kept alive by
+-// a foreground service, and a folder copied there over USB moved into place.
++// launcher_platform_android.cpp - the Android launcher reads game installs
++// directly from shared storage, using the path picker and access permission
++// supplied by RecompActivity.
+ #include "launcher_sdl.h"
+ 
+ #include "../../platform/os.h"
+@@ -9,8 +8,10 @@
+ 
+ #include <jni.h>
+ 
++#include <algorithm>
+ #include <map>
+ #include <mutex>
++#include <vector>
+ 
+ namespace launcher {
+ namespace {
+@@ -81,98 +82,18 @@ bool copy_fd(int from, int to) {
+     }
+ }
+ 
+-// A folder the player picked: its documents listed through the activity and
+-// each one read through a descriptor.
+-class TreeSource final : public Source {
+-  public:
+-    explicit TreeSource(std::string uri) : uri_(std::move(uri)) {}
+-    bool list(std::vector<Entry> *out, std::string *error) override {
+-        out->clear();
+-        docs_.clear();
+-        JNIEnv *e = env();
+-        jmethodID m = e->GetStaticMethodID(g_activity, "launcherListTree",
+-                                           "(Ljava/lang/String;)[Ljava/lang/String;");
+-        jstring u = jstr(e, uri_);
+-        auto rows = static_cast<jobjectArray>(e->CallStaticObjectMethod(g_activity, m, u));
+-        e->DeleteLocalRef(u);
+-        if (!rows) {
+-            if (error)
+-                *error = "the chosen folder cannot be read";
+-            return false;
+-        }
+-        const jsize n = e->GetArrayLength(rows);
+-        for (jsize i = 0; i < n; ++i) {
+-            auto row = static_cast<jstring>(e->GetObjectArrayElement(rows, i));
+-            const std::string text = cstr(e, row);
+-            e->DeleteLocalRef(row);
+-            std::vector<std::string> f;
+-            for (size_t start = 0;;) {
+-                const size_t tab = text.find('\t', start);
+-                f.push_back(
+-                    text.substr(start, tab == std::string::npos ? std::string::npos : tab - start));
+-                if (tab == std::string::npos)
+-                    break;
+-                start = tab + 1;
+-            }
+-            if (f.size() != 5)
+-                continue;
+-            Entry en;
+-            en.relative = f[0];
+-            en.size = strtoull(f[1].c_str(), nullptr, 10);
+-            en.mtime = strtoll(f[2].c_str(), nullptr, 10);
+-            en.is_dir = f[4] == "1";
+-            en.index = uint32_t(docs_.size());
+-            docs_.push_back(f[3]);
+-            out->push_back(en);
+-        }
+-        e->DeleteLocalRef(rows);
+-        return true;
+-    }
+-    bool read(const Entry &en, const std::function<bool(const uint8_t *, size_t)> &sink,
+-              std::string *error) override {
+-        const int fd = en.index < docs_.size() ? open_fd(docs_[en.index], "r") : -1;
+-        if (fd < 0) {
+-            if (error)
+-                *error = "cannot open " + en.relative;
+-            return false;
+-        }
+-        std::vector<uint8_t> buf(1 << 20);
+-        bool ok = true;
+-        for (;;) {
+-            const int64_t n = os_fd_read(fd, buf.data(), buf.size());
+-            if (n < 0) {
+-                if (error)
+-                    *error = "cannot read " + en.relative;
+-                ok = false;
+-                break;
+-            }
+-            if (n == 0 || !sink(buf.data(), size_t(n))) {
+-                ok = n == 0;
+-                break;
+-            }
+-        }
+-        os_fd_close(fd);
+-        return ok;
+-    }
+-
+-  private:
+-    std::string uri_;
+-    std::vector<std::string> docs_;
+-};
+-
+ class AndroidPlatform final : public Platform {
+   public:
+     explicit AndroidPlatform(std::string external) : external_(std::move(external)) {}
+ 
+     PlatformInfo info() override {
+         PlatformInfo i;
+-        i.plays_in_place = false;
++        i.plays_in_place = true;
+         i.can_pick_folder = true;
+-        i.can_pick_zip = true;
++        i.can_pick_zip = false;
+         i.can_open_folder = false;
+         i.can_diagnostics = true;
+         i.touch = true;
+-        i.import_root = external_ + "/game";
+         i.profile_dir = host_layout().profile_dir;
+         i.launcher_background = external_ + "/launcher/aomee-launcher-background.bmp";
+         JNIEnv *e = env();
+@@ -182,12 +103,13 @@ class AndroidPlatform final : public Platform {
+         i.build_version = cstr(e, version_name);
+         if (version_name)
+             e->DeleteLocalRef(version_name);
+-        i.drop_hint = "Or copy the game folder from a computer over USB into " + external_ +
+-                      " (any folder name), then open the app again.";
++        i.folders_file = host_layout().profile_dir + "/game-folders.txt";
++        i.cache_file = host_layout().profile_dir + "/game-hashes.txt";
++        i.drop_hint = "Allow shared-storage access, then choose the installed game folder. AoMEE reads it in place.";
+         return i;
+     }
+     void pick_folder(PickDone done) override {
+-        pick(kPickTree, "", wrap(std::move(done), true));
++        pick(kPickTree, "", std::move(done));
+     }
+     void pick_zip(PickDone done) override {
+         pick(kPickZip, "", wrap(std::move(done), false));
+@@ -239,34 +161,57 @@ class AndroidPlatform final : public Platform {
+         });
+     }
+     std::unique_ptr<Source> open(const Picked &p, std::string *error) override {
+-        if (p.tree)
+-            return std::make_unique<TreeSource>(p.uri);
+         if (!p.uri.empty())
+             return zip_source_fd(open_fd(p.uri, "r"), error);
+         return Platform::open(p, error);
+     }
+     std::vector<std::string> candidates(const Spec &spec) override {
+-        // A game folder copied into the app's files over USB, under any name.
+-        std::vector<std::string> out;
+-        std::pair<std::vector<std::string> *, const std::string *> ctx(&out, &external_);
+-        os_listdir(
+-            external_.c_str(),
+-            [](const char *name, void *user) {
+-                auto *c =
+-                    static_cast<std::pair<std::vector<std::string> *, const std::string *> *>(user);
+-                if (name[0] != '.')
+-                    c->first->push_back(*c->second + "/" + name);
+-                return 0;
+-            },
+-            &ctx);
++        // Match RA3-Native's bounded filesystem scan: search shared storage
++        // roots through three directory levels without staging the game.
++        std::vector<std::string> roots;
++        if (!external_.empty()) {
++            const size_t app_data = external_.find("/Android/data/");
++            roots.push_back(app_data == std::string::npos ? external_ : external_.substr(0, app_data));
++        }
++        std::vector<std::string> storage;
++        os_listdir("/storage", [](const char *name, void *user) {
++            static_cast<std::vector<std::string> *>(user)->emplace_back(name);
++            return 0;
++        }, &storage);
++        for (const std::string &name : storage)
++            if (name != "emulated" && name != "self")
++                roots.push_back("/storage/" + name);
++
++        std::vector<std::pair<std::string, int>> pending;
++        for (const std::string &root : roots)
++            pending.emplace_back(root, 0);
+         std::vector<std::string> found;
+-        for (const std::string &dir : out) {
+-            const std::string name = dir.substr(dir.find_last_of('/') + 1);
+-            if (name == "game" || name == "profile" || name.compare(0, 6, "cache-") == 0)
+-                continue;
++        size_t cursor = 0;
++        while (cursor < pending.size() && cursor < 20000) {
++            const auto [dir, depth] = pending[cursor++];
+             OsStat st{};
+-            if (os_stat(dir.c_str(), &st) == 0 && st.is_dir && !find_root(spec, dir).empty())
+-                found.push_back(dir);
++            if (os_stat(dir.c_str(), &st) != 0 || !st.is_dir)
++                continue;
++            if (!find_name(dir, spec.executable).empty()) {
++                const std::string root = find_root(spec, dir);
++                if (!root.empty() && std::find(found.begin(), found.end(), root) == found.end())
++                    found.push_back(root);
++            }
++            if (depth >= 3)
++                continue;
++            std::vector<std::string> children;
++            os_listdir(dir.c_str(), [](const char *name, void *user) {
++                static_cast<std::vector<std::string> *>(user)->emplace_back(name);
++                return 0;
++            }, &children);
++            for (const std::string &name : children) {
++                if (name.empty() || name[0] == '.' || name == "Android")
++                    continue;
++                const std::string child = dir + "/" + name;
++                OsStat link{};
++                if (os_lstat(child.c_str(), &link) == 0 && !link.is_symlink && link.is_dir)
++                    pending.emplace_back(child, depth + 1);
++            }
+         }
+         return found;
+     }
+@@ -374,6 +319,8 @@ extern "C" JNIEXPORT void JNICALL Java_dev_recompkit_RecompActivity_nativePicked
+         launcher::Picked p;
+         p.uri = launcher::cstr(e, u);
+         p.name = launcher::cstr(e, nm);
++        if (request == launcher::kPickTree)
++            p.path = p.uri;
+         picked.push_back(p);
+         e->DeleteLocalRef(u);
+         e->DeleteLocalRef(nm);
+diff --git a/host/launcher/launcher_sdl.cpp b/host/launcher/launcher_sdl.cpp
+index 4c7987f..c8606c6 100644
+--- a/host/launcher/launcher_sdl.cpp
++++ b/host/launcher/launcher_sdl.cpp
+@@ -197,7 +197,7 @@ std::string run(SDL_Window *window, gpu::Device *device, void *native_surface, P
+     uint64_t next_step = SDL_GetTicksNS() + 500000000ull;
+     while (!launcher.finished() && !launcher.quit()) {
+         if (script_step < script.size() && SDL_GetTicksNS() >= next_step &&
+-            launcher.screen() != Screen::Importing) {
++            launcher.screen() != Screen::Importing && launcher.screen() != Screen::Checking) {
+             const std::string &k = script[script_step++];
+             next_step = SDL_GetTicksNS() + 300000000ull;
+             fprintf(stderr, "[launcher] script: %s\n", k.c_str());
+@@ -221,7 +221,8 @@ std::string run(SDL_Window *window, gpu::Device *device, void *native_surface, P
+                 launcher.drop(k.substr(5));
+         }
+         SDL_Event e;
+-        const bool busy = launcher.screen() == Screen::Importing || launcher.counting_down();
++        const bool busy = launcher.screen() == Screen::Importing ||
++                          launcher.screen() == Screen::Checking || launcher.counting_down();
+         if (SDL_WaitEventTimeout(&e, busy ? 50 : 250)) {
+             do {
+                 switch (e.type) {
+diff --git a/host/launcher/launcher_ui.cpp b/host/launcher/launcher_ui.cpp
+index 5e3b14c..a1e64d7 100644
+--- a/host/launcher/launcher_ui.cpp
++++ b/host/launcher/launcher_ui.cpp
+@@ -106,6 +106,47 @@ void Launcher::evaluate(const std::string &root) {
+     dirty_ = true;
+ }
+ 
++void Launcher::begin_check(const std::string &root) {
++    countdown_ = 0;
++    // Desktop folder drops and pickers were synchronous before progress
++    // reporting. Keep their immediate behavior; Android shows the progress UI.
++    if (!info_.touch) {
++        evaluate(root);
++        if (status_.state == State::Ready)
++            remember_folder(info_.folders_file, status_.root);
++        screen_ = Screen::Main;
++        rebuild();
++        return;
++    }
++    screen_ = Screen::Checking;
++    {
++        std::lock_guard<std::mutex> lock(shared_->m);
++        shared_->progress = {};
++        shared_->progress.files_total = spec_.required_dirs.size() + 2;
++        shared_->progress.current = "Finding " + spec_.executable;
++        shared_->checking = true;
++        shared_->check_done = false;
++    }
++    rebuild();
++    auto shared = shared_;
++    const Spec spec = spec_;
++    const std::string cache = info_.cache_file;
++    platform_.run_in_background([shared, spec, root, cache]() {
++        Status result = check(spec, root, cache, [shared](const CheckProgress &p) {
++            std::lock_guard<std::mutex> lock(shared->m);
++            shared->progress.files_done = p.steps_done;
++            shared->progress.files_total = p.steps_total;
++            shared->progress.bytes_done = p.bytes_done;
++            shared->progress.bytes_total = p.bytes_total;
++            shared->progress.current = p.current;
++        });
++        std::lock_guard<std::mutex> lock(shared->m);
++        shared->check_status = std::move(result);
++        shared->checking = false;
++        shared->check_done = true;
++    });
++}
++
+ void Launcher::start(const std::string &known) {
+     Status best;
+     auto consider = [&](const std::string &root) {
+@@ -174,7 +215,7 @@ void Launcher::advance(double seconds) {
+ 
+ void Launcher::drop(const std::string &path) {
+     countdown_ = 0;
+-    if (screen_ == Screen::Importing)
++    if (screen_ == Screen::Importing || screen_ == Screen::Checking)
+         return;
+     OsStat st{};
+     if (os_stat(path.c_str(), &st) != 0)
+@@ -187,11 +228,7 @@ void Launcher::drop(const std::string &path) {
+             show("No " + spec_.executable + " in " + path + " or the two folder levels below it.");
+             return;
+         }
+-        evaluate(root);
+-        if (status_.state == State::Ready)
+-            remember_folder(info_.folders_file, root);
+-        screen_ = Screen::Main;
+-        rebuild();
++        begin_check(root);
+         return;
+     }
+     begin_import(p);
+@@ -220,7 +257,8 @@ void Launcher::rebuild() {
+             for (size_t i = 0; i < found_.size() && i < 4; ++i)
+                 if (found_[i] != status_.root)
+                     add(kUseCandidate + int(i), "Use " + shorten(display(found_[i]), 44));
+-            if (status_.state == State::Ready && status_.root != info_.import_root)
++            if (status_.state == State::Ready && !info_.import_root.empty() &&
++                status_.root != info_.import_root)
+                 add(kCopyIntoApp, "Copy into app storage");
+         } else {
+             const bool have = status_.state != State::NotFound;
+@@ -262,6 +300,8 @@ void Launcher::rebuild() {
+     case Screen::About:
+         add(kBack, "Back");
+         break;
++    case Screen::Checking:
++        break;
+     case Screen::Importing:
+         add(kCancel, "Cancel");
+         break;
+@@ -300,11 +340,7 @@ void Launcher::pick_then(bool folder, bool play_in_place) {
+                                " or the two folder levels below it.");
+                     return;
+                 }
+-                self->evaluate(root);
+-                if (self->status_.state == State::Ready)
+-                    remember_folder(self->info_.folders_file, root);
+-                self->screen_ = Screen::Main;
+-                self->rebuild();
++                self->begin_check(root);
+                 return;
+             }
+             self->begin_import(picked[0]);
+@@ -382,18 +418,31 @@ void Launcher::tick() {
+     // A picker result may start (and, run inline, finish) an import.
+     for (auto &fn : posted)
+         fn();
+-    bool done = false;
++    bool done = false, checked_done = false;
++    Status checked;
+     ImportOutcome outcome;
+     {
+         std::lock_guard<std::mutex> lock(shared_->m);
++        if (shared_->check_done) {
++            checked_done = true;
++            shared_->check_done = false;
++            checked = shared_->check_status;
++        }
+         if (shared_->import_done) {
+             done = true;
+             shared_->import_done = false;
+             outcome = shared_->outcome;
+         }
+-        if (shared_->importing)
++        if (shared_->importing || shared_->checking)
+             dirty_ = true;
+     }
++    if (checked_done) {
++        status_ = std::move(checked);
++        if (status_.state == State::Ready)
++            remember_folder(info_.folders_file, status_.root);
++        screen_ = Screen::Main;
++        rebuild();
++    }
+     if (!done)
+         return;
+     platform_.import_activity(false, nullptr);
+@@ -453,10 +502,7 @@ void Launcher::activate(int id) {
+     if (id >= kUseCandidate && id < kUseCandidate + 100) {
+         const std::string root = found_[size_t(id - kUseCandidate)];
+         if (info_.plays_in_place) {
+-            evaluate(root);
+-            if (status_.state == State::Ready)
+-                remember_folder(info_.folders_file, root);
+-            rebuild();
++            begin_check(root);
+         } else {
+             Picked p;
+             p.path = root;
+@@ -701,18 +747,20 @@ void Launcher::pointer(int x, int y, bool pressed) {
+ void Launcher::layout(int w, int h, int s, int top) {
+     // One centred column under the text; two when one does not fit.
+     const int n = int(buttons_.size());
+-    const int bh = 24 * s, gap = 6 * s, bottom = h - 18 * s;
++    const int bh = 34 * s, gap = 10 * s, bottom = h - 18 * s;
+     int columns = 1;
+-    int bw = std::min(w - 32 * s, 360 * s);
+-    if (top + n * (bh + gap) > bottom && w >= 2 * 200 * s + 48 * s) {
++    int bw = std::min(w - 32 * s, 480 * s);
++    const bool wide = w > 2 * h;
++    if ((wide || top + n * (bh + gap) > bottom) && w >= 2 * 200 * s + 48 * s) {
+         columns = 2;
+-        bw = std::min((w - 48 * s) / 2, 360 * s);
++        bw = std::min((w - 48 * s) / 2, 480 * s);
+     }
+     columns_ = columns;
+     const int rows = (n + columns - 1) / columns;
+     const int total = rows * (bh + gap) - gap;
+-    // Under the text when there is room, else as low as they fit.
+-    const int y0 = std::max(0, std::min(std::max(top, bottom - total), bottom - total));
++    // Center the larger button group in the space below the status text.
++    const int y0 = std::max(0, std::min(top + std::max(0, bottom - top - total) / 2,
++                                       bottom - total));
+     const int x0 = (w - (columns * bw + (columns - 1) * 16 * s)) / 2;
+     for (int i = 0; i < n; ++i)
+         buttons_[size_t(i)].rect = {x0 + (i % columns) * (bw + 16 * s),
+@@ -792,30 +840,42 @@ void Launcher::draw(Canvas &c, int s) {
+         break;
+     }
+     std::vector<std::pair<std::string, Color>> lines;
+-    if (screen_ == Screen::Importing) {
++    if (screen_ == Screen::Importing || screen_ == Screen::Checking) {
+         Progress p;
+         {
+             std::lock_guard<std::mutex> lock(shared_->m);
+             p = shared_->progress;
+         }
+-        c.text(px, py, "Importing...", 2 * s, kText);
++        const bool checking = screen_ == Screen::Checking;
++        c.text(px, py, checking ? "Checking game files..." : "Importing...", 2 * s, kText);
+         py += Canvas::text_height(2 * s) + 8 * s;
+         const Rect bar{px, py, pw, 14 * s};
+         c.fill(bar, kButtonOff);
+-        const double frac = p.bytes_total ? double(p.bytes_done) / double(p.bytes_total) : 0.0;
++        const double frac = checking
++                                ? (p.files_total
++                                       ? (double(p.files_done) +
++                                          (p.bytes_total ? double(p.bytes_done) / p.bytes_total : 0.0)) /
++                                             double(p.files_total)
++                                       : 0.0)
++                                : (p.bytes_total ? double(p.bytes_done) / double(p.bytes_total) : 0.0);
+         c.fill({bar.x, bar.y, int(bar.w * std::min(1.0, frac)), bar.h}, kReady);
+         py += bar.h + 8 * s;
+-        const std::string counts = std::to_string(p.files_done) + " / " +
+-                                   std::to_string(p.files_total) + " files, " +
+-                                   human_bytes(p.bytes_done) + " of " + human_bytes(p.bytes_total);
++        const std::string counts = checking
++                                       ? std::to_string(int(std::min(1.0, frac) * 100.0)) +
++                                             "%  -  " + std::to_string(p.files_done) + " / " +
++                                             std::to_string(p.files_total) + " checks"
++                                       : std::to_string(p.files_done) + " / " +
++                                             std::to_string(p.files_total) + " files, " +
++                                             human_bytes(p.bytes_done) + " of " +
++                                             human_bytes(p.bytes_total);
+         c.text(px, py, counts, 2 * s, kDim);
+         py += Canvas::text_height(2 * s) + 6 * s;
+         c.text(px, py, shorten(p.current, size_t(pw / (12 * s))), 2 * s, kDim);
+         py += Canvas::text_height(2 * s) + 6 * s;
+-        py += c.paragraph(
+-            px, py, pw,
+-            "Keep the app open. If it stops, importing again continues where it left off.", 2 * s,
+-            kDim);
++        py += c.paragraph(px, py, pw,
++                          checking ? "The game stays in its original folder; no copy is made."
++                                   : "Keep the app open. Importing again continues where it left off.",
++                          2 * s, kDim);
+     } else if (screen_ == Screen::Message) {
+         py += c.paragraph(px, py, pw, message_, 2 * s, kText);
+     } else {
+diff --git a/host/launcher/launcher_ui.h b/host/launcher/launcher_ui.h
+index 5bfc08d..a32815f 100644
+--- a/host/launcher/launcher_ui.h
++++ b/host/launcher/launcher_ui.h
+@@ -84,7 +84,7 @@ class Platform {
+     virtual void run_in_background(std::function<void()> work);
+ };
+ 
+-enum class Screen { Main, Manage, Diagnostics, About, Importing, Message };
++enum class Screen { Main, Manage, Diagnostics, About, Checking, Importing, Message };
+ enum class Key { Up, Down, Left, Right, Next, Previous, Activate, Back };
+ 
+ enum Action : int {
+@@ -176,6 +176,7 @@ class Launcher {
+   private:
+     void rebuild();
+     void evaluate(const std::string &root);
++    void begin_check(const std::string &root);
+     void pick_then(bool folder, bool play_in_place);
+     void begin_import(const Picked &p);
+     void show(const std::string &text);
+@@ -203,6 +204,8 @@ class Launcher {
+         std::mutex m;
+         std::vector<std::function<void()>> posted;
+         Progress progress;
++        Status check_status;
++        bool checking = false, check_done = false;
+         bool importing = false, import_done = false;
+         ImportOutcome outcome;
+     };
+diff --git a/host/sdl/main.cpp b/host/sdl/main.cpp
+index 9dcce7e..f168827 100644
+--- a/host/sdl/main.cpp
++++ b/host/sdl/main.cpp
+@@ -1880,7 +1880,7 @@ int main(int argc, char **argv) {
+     std::string game_error;
+ #ifdef __ANDROID__
+     platform_ui_init_hints(); // stdout and stderr reach logcat from here on
+-    (void)exe_flag;           // The mobile app always uses its own external data root.
++    (void)exe_flag;           // Android uses the install path remembered by the launcher.
+     // SDL's Java glue has initialized the app-specific external files path
+     // before SDL_main. Resolve it before host_layout caches a profile path.
+     const char *external = SDL_GetAndroidExternalStoragePath();
+@@ -1902,7 +1902,7 @@ int main(int argc, char **argv) {
+         if (!resources || !*resources)
+             os_setenv("RECOMP_RESOURCES_DIR", data_root.c_str());
+         game = game_path_resolve(nullptr, data_root.c_str());
+-        // Missing data is the launcher's to explain and import.
++        // Missing data is the launcher's to explain and locate.
+         if (!game.exe.empty())
+             SDL_Log("[android] game data: %s", game.exe.c_str());
+     }
+diff --git a/platform/android/app/src/main/AndroidManifest.xml.in b/platform/android/app/src/main/AndroidManifest.xml.in
+index c9c8248..f958cd8 100644
+--- a/platform/android/app/src/main/AndroidManifest.xml.in
++++ b/platform/android/app/src/main/AndroidManifest.xml.in
+@@ -3,6 +3,9 @@
+     package="@bundle_id@">
+     <uses-feature android:name="android.hardware.vulkan.version"
+         android:version="0x401000" android:required="true" />
++    <!-- AoMEE reads the owner's game installation directly from shared storage. -->
++    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
++    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+     <!-- The launcher's import keeps running in a foreground service. -->
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+@@ -25,12 +28,6 @@
+                 <action android:name="android.intent.action.MAIN" />
+                 <category android:name="android.intent.category.LAUNCHER" />
+             </intent-filter>
+-            <!-- "Open with" on a ZIP of the game imports it. -->
+-            <intent-filter>
+-                <action android:name="android.intent.action.VIEW" />
+-                <category android:name="android.intent.category.DEFAULT" />
+-                <data android:scheme="content" android:mimeType="application/zip" />
+-            </intent-filter>
+         </activity>
+         <provider android:name="dev.recompkit.DiagnosticsProvider"
+             android:authorities="${applicationId}.diagnostics"
+diff --git a/platform/android/app/src/main/java/dev/recompkit/RecompActivity.java b/platform/android/app/src/main/java/dev/recompkit/RecompActivity.java
+index d633075..13473de 100644
+--- a/platform/android/app/src/main/java/dev/recompkit/RecompActivity.java
++++ b/platform/android/app/src/main/java/dev/recompkit/RecompActivity.java
+@@ -5,17 +5,21 @@ import android.content.ClipData;
+ import android.content.ClipboardManager;
+ import android.content.Context;
+ import android.content.Intent;
++import android.app.AlertDialog;
+ import android.content.pm.ActivityInfo;
+ import android.database.Cursor;
+ import android.net.Uri;
+ import android.os.Build;
++import android.os.Environment;
+ import android.os.Process;
+ import android.os.ParcelFileDescriptor;
+ import android.os.VibrationEffect;
+ import android.os.Vibrator;
+ import android.os.VibratorManager;
+-import android.provider.DocumentsContract;
+ import android.provider.OpenableColumns;
++import android.provider.Settings;
++import android.os.storage.StorageManager;
++import android.os.storage.StorageVolume;
+ import android.view.HapticFeedbackConstants;
+ import android.view.WindowManager;
+ 
+@@ -31,6 +35,7 @@ import java.util.zip.ZipEntry;
+ import java.util.zip.ZipOutputStream;
+ import java.util.ArrayList;
+ import java.util.Arrays;
++import java.util.Collections;
+ import java.util.HashSet;
+ 
+ import org.libsdl.app.SDLActivity;
+@@ -48,6 +53,9 @@ public class RecompActivity extends SDLActivity {
+ 
+     static RecompActivity sActivity;
+     static String sViewUri;
++    private int pendingFolderPicker = -1;
++    private boolean pendingFolderSettings;
++    private static final int REQUEST_READ_STORAGE = 0x5211;
+ 
+     /** A picker answered: `uris` is empty when the player cancelled. */
+     static native void nativePicked(int request, String[] uris, String[] names);
+@@ -125,6 +133,27 @@ public class RecompActivity extends SDLActivity {
+         }
+     }
+ 
++    @Override
++    protected void onResume() {
++        super.onResume();
++        if (pendingFolderPicker < 0 || !pendingFolderSettings)
++            return;
++        int request = pendingFolderPicker;
++        pendingFolderPicker = -1;
++        pendingFolderSettings = false;
++        if (hasSharedStorageAccess()) {
++            browseGameFolder(request, Environment.getExternalStorageDirectory());
++        } else {
++            new AlertDialog.Builder(this)
++                    .setTitle("Storage access needed")
++                    .setMessage("Allow AoMEE to access files so it can read your installed game in place.")
++                    .setPositiveButton("Open settings", (dialog, which) -> requestSharedStorageAccess(request))
++                    .setNegativeButton("Cancel", (dialog, which) ->
++                            nativePicked(request, new String[0], new String[0]))
++                    .show();
++        }
++    }
++
+     /**
+      * The game's on-screen control layouts, from the APK's assets to the app's
+      * external files folder, where the native side reads them as
+@@ -247,10 +276,16 @@ public class RecompActivity extends SDLActivity {
+             return;
+         }
+         a.runOnUiThread(() -> {
+-            Intent intent;
+             if (request == PICK_TREE) {
+-                intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+-            } else if (request == CREATE_EXPORT) {
++                if (a.hasSharedStorageAccess()) {
++                    a.browseGameFolder(request, Environment.getExternalStorageDirectory());
++                } else {
++                    a.requestSharedStorageAccess(request);
++                }
++                return;
++            }
++            Intent intent;
++            if (request == CREATE_EXPORT) {
+                 intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                 intent.addCategory(Intent.CATEGORY_OPENABLE);
+                 intent.setType("application/zip");
+@@ -270,6 +305,152 @@ public class RecompActivity extends SDLActivity {
+         });
+     }
+ 
++    private boolean hasSharedStorageAccess() {
++        if (Build.VERSION.SDK_INT >= 30)
++            return Environment.isExternalStorageManager();
++        return Build.VERSION.SDK_INT < 23
++                || checkSelfPermission("android.permission.READ_EXTERNAL_STORAGE")
++                        == android.content.pm.PackageManager.PERMISSION_GRANTED;
++    }
++
++    private void requestSharedStorageAccess(int request) {
++        if (Build.VERSION.SDK_INT < 23) {
++            browseGameFolder(request, Environment.getExternalStorageDirectory());
++            return;
++        }
++        if (Build.VERSION.SDK_INT < 30) {
++            pendingFolderPicker = request;
++            requestPermissions(new String[] {"android.permission.READ_EXTERNAL_STORAGE"},
++                    REQUEST_READ_STORAGE);
++            return;
++        }
++        pendingFolderPicker = request;
++        pendingFolderSettings = true;
++        try {
++            startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
++                    Uri.parse("package:" + getPackageName())));
++        } catch (Exception e) {
++            try {
++                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
++            } catch (Exception ignored) {
++                pendingFolderPicker = -1;
++                pendingFolderSettings = false;
++                nativePicked(request, new String[0], new String[0]);
++            }
++        }
++    }
++
++    @Override
++    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
++        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
++        if (requestCode != REQUEST_READ_STORAGE || pendingFolderPicker < 0)
++            return;
++        int request = pendingFolderPicker;
++        pendingFolderPicker = -1;
++        if (grantResults.length > 0
++                && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED)
++            browseGameFolder(request, Environment.getExternalStorageDirectory());
++        else
++            nativePicked(request, new String[0], new String[0]);
++    }
++
++    private ArrayList<File> storageRoots() {
++        ArrayList<File> candidates = new ArrayList<>();
++        candidates.add(Environment.getExternalStorageDirectory());
++        try {
++            StorageManager manager = (StorageManager) getSystemService(Context.STORAGE_SERVICE);
++            if (manager != null && Build.VERSION.SDK_INT >= 30) {
++                for (StorageVolume volume : manager.getStorageVolumes()) {
++                    File root = volume.getDirectory();
++                    if (root != null)
++                        candidates.add(root);
++                }
++            }
++        } catch (Exception ignored) {
++        }
++        File storage = new File("/storage");
++        File[] volumes = storage.listFiles();
++        if (volumes != null) {
++            for (File volume : volumes) {
++                if (!volume.getName().equals("emulated") && !volume.getName().equals("self"))
++                    candidates.add(volume);
++            }
++        }
++        ArrayList<File> roots = new ArrayList<>();
++        HashSet<String> seen = new HashSet<>();
++        for (File root : candidates) {
++            try {
++                String canonical = root.getCanonicalPath();
++                if (root.isDirectory() && root.listFiles() != null && seen.add(canonical))
++                    roots.add(root);
++            } catch (Exception ignored) {
++            }
++        }
++        return roots;
++    }
++
++    private void browseGameFolder(int request, File directory) {
++        ArrayList<File> roots = storageRoots();
++        File[] files = directory.listFiles();
++        ArrayList<File> folders = new ArrayList<>();
++        if (files != null) {
++            for (File file : files) {
++                if (file.isDirectory() && !file.isHidden() && !file.getName().equals("Android"))
++                    folders.add(file);
++            }
++        }
++        Collections.sort(folders, (left, right) -> left.getName().compareToIgnoreCase(right.getName()));
++        boolean isRoot = false;
++        ArrayList<File> otherRoots = new ArrayList<>();
++        try {
++            String path = directory.getCanonicalPath();
++            for (File root : roots)
++                if (root.getCanonicalPath().equals(path))
++                    isRoot = true;
++            if (isRoot || directory.getParentFile() == null)
++                for (File root : roots)
++                    if (!root.getCanonicalPath().equals(path))
++                        otherRoots.add(root);
++        } catch (Exception ignored) {
++        }
++        boolean canUp = !isRoot && directory.getParentFile() != null;
++        ArrayList<String> labels = new ArrayList<>();
++        if (canUp)
++            labels.add("UP  ..");
++        for (File root : otherRoots)
++            labels.add("STORAGE  " + root.getName());
++        for (File folder : folders)
++            labels.add("FOLDER  " + folder.getName());
++
++        AlertDialog dialog = new AlertDialog.Builder(this)
++                .setTitle(directory.getAbsolutePath())
++                .setItems(labels.toArray(new String[0]), (d, which) -> {
++                    int index = which;
++                    if (canUp) {
++                        if (index == 0) {
++                            browseGameFolder(request, directory.getParentFile());
++                            return;
++                        }
++                        index--;
++                    }
++                    if (index < otherRoots.size()) {
++                        browseGameFolder(request, otherRoots.get(index));
++                        return;
++                    }
++                    index -= otherRoots.size();
++                    if (index >= 0 && index < folders.size())
++                        browseGameFolder(request, folders.get(index));
++                })
++                .setNeutralButton("Use this folder", (d, which) ->
++                        nativePicked(request, new String[] {directory.getAbsolutePath()},
++                                new String[] {directory.getName()}))
++                .setNegativeButton("Cancel", (d, which) ->
++                        nativePicked(request, new String[0], new String[0]))
++                .create();
++        dialog.setOnCancelListener(d -> nativePicked(request, new String[0], new String[0]));
++        dialog.show();
++    }
++
+     @Override
+     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+         if (requestCode < PICK_TREE || requestCode > CREATE_EXPORT) {
+@@ -281,12 +462,6 @@ public class RecompActivity extends SDLActivity {
+             return;
+         }
+         Uri uri = data.getData();
+-        if (requestCode == PICK_TREE) {
+-            try {
+-                getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+-            } catch (SecurityException ignored) {
+-            }
+-        }
+         nativePicked(requestCode, new String[] {uri.toString()}, new String[] {displayName(uri)});
+     }
+ 
+@@ -312,50 +487,6 @@ public class RecompActivity extends SDLActivity {
+         }
+     }
+ 
+-    /**
+-     * Every document under a tree the player picked, as
+-     * "relative\tsize\tmtime\tdocumentUri\tisDirectory".
+-     */
+-    public static String[] launcherListTree(String treeUri) {
+-        ArrayList<String> out = new ArrayList<>();
+-        try {
+-            Uri tree = Uri.parse(treeUri);
+-            String rootId = DocumentsContract.getTreeDocumentId(tree);
+-            listChildren(sActivity.getContentResolver(), tree, rootId, "", out, 0);
+-        } catch (Exception e) {
+-            return null;
+-        }
+-        return out.toArray(new String[0]);
+-    }
+-
+-    private static void listChildren(ContentResolver resolver, Uri tree, String parentId, String prefix,
+-                                     ArrayList<String> out, int depth) {
+-        if (depth > 16)
+-            return;
+-        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId);
+-        String[] columns = {DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+-                            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+-                            DocumentsContract.Document.COLUMN_MIME_TYPE,
+-                            DocumentsContract.Document.COLUMN_SIZE,
+-                            DocumentsContract.Document.COLUMN_LAST_MODIFIED};
+-        try (Cursor c = resolver.query(children, columns, null, null, null)) {
+-            if (c == null)
+-                return;
+-            while (c.moveToNext()) {
+-                String id = c.getString(0);
+-                String name = c.getString(1);
+-                boolean dir = DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2));
+-                long size = c.isNull(3) ? 0 : c.getLong(3);
+-                long mtime = c.isNull(4) ? 0 : c.getLong(4) / 1000;
+-                String relative = prefix.isEmpty() ? name : prefix + "/" + name;
+-                Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, id);
+-                out.add(relative + "\t" + size + "\t" + mtime + "\t" + doc + "\t" + (dir ? 1 : 0));
+-                if (dir)
+-                    listChildren(resolver, tree, id, relative, out, depth + 1);
+-            }
+-        }
+-    }
+-
+     /** The import started, advanced or ended: keep the screen on and the process alive. */
+     public static void launcherImportActivity(boolean active, long done, long total, String current) {
+         final RecompActivity a = sActivity;
