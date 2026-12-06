@@ -71,8 +71,11 @@ jobs:
           set -euo pipefail
           for patch in patches/recomp-kit/*.patch; do
             if [[ "$patch" == *0011-android-in-place-game-storage.patch ]]; then
-              git -C kit apply --3way --index --check "../$patch"
-              git -C kit apply --3way --index "../$patch"
+              if ! git -C kit apply --3way --index "../$patch"; then
+                git -C kit status --short
+                git -C kit diff --cc -- host/launcher/launcher_platform_android.cpp host/launcher/launcher_ui.cpp host/launcher/launcher_ui.h platform/android/app/src/main/AndroidManifest.xml.in platform/android/app/src/main/java/dev/recompkit/RecompActivity.java
+                exit 1
+              fi
             else
               git -C kit apply --index --unidiff-zero --ignore-whitespace --check "../$patch"
               git -C kit apply --index --unidiff-zero --ignore-whitespace "../$patch"
