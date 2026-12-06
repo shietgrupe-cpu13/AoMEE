@@ -41,6 +41,18 @@ mouse_device_right = 0
 camera = 0
 
 [controls]
-# Start with the on-screen controls; a physical keyboard can be enabled in settings.
-default_layout = "pad"
+# AoM-specific touch layout uses the stock hotkeys in DefaultKeyMap2.2.xml.
+default_layout = "aom-rts"
 pad = "mapped"
+
+[controls.mapped]
+cross = "mouse_left"
+circle = "mouse_right"
+square = "key:A"
+triangle = "key:Q"
+l1 = "key:Period"
+r1 = "key:V"
+l2 = "key:E"
+r2 = "key:B"
+select = "key:F10"
+start = "key:Escape"

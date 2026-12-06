@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "name": "Age of Mythology RTS",
+  "opacity": 0.82,
+  "scale": 1.0,
+  "safe_inset": true,
+  "groups": [
+    {
+      "id": "camera",
+      "controls": [
+        {"kind": "dpad", "anchor": "bottom-left", "x": 30, "y": 30, "size": 132, "label": "CAM"}
+      ]
+    },
+    {
+      "id": "commands",
+      "controls": [
+        {"kind": "button", "button": "cross", "anchor": "bottom-right", "x": 34, "y": 34, "size": 68, "label": "SELECT"},
+        {"kind": "button", "button": "circle", "anchor": "bottom-right", "x": 112, "y": 34, "size": 68, "label": "ORDER"},
+        {"kind": "button", "button": "square", "anchor": "bottom-right", "x": 34, "y": 112, "size": 68, "label": "ATTACK"},
+        {"kind": "button", "button": "triangle", "anchor": "bottom-right", "x": 112, "y": 112, "size": 68, "label": "STOP"},
+        {"kind": "button", "button": "l1", "anchor": "bottom-right", "x": 34, "y": 190, "size": 68, "label": "IDLE"},
+        {"kind": "button", "button": "r1", "anchor": "bottom-right", "x": 112, "y": 190, "size": 68, "label": "VILLAGER"},
+        {"kind": "button", "button": "l2", "anchor": "bottom-right", "x": 34, "y": 268, "size": 68, "label": "HOUSE"},
+        {"kind": "button", "button": "r2", "anchor": "bottom-right", "x": 112, "y": 268, "size": 68, "label": "BARRACKS"}
+      ]
+    },
+    {
+      "id": "groups",
+      "controls": [
+        {"kind": "key", "scancode": "1", "anchor": "top-left", "x": 28, "y": 28, "size": 52},
+        {"kind": "key", "scancode": "2", "anchor": "top-left", "x": 88, "y": 28, "size": 52},
+        {"kind": "key", "scancode": "3", "anchor": "top-left", "x": 148, "y": 28, "size": 52},
+        {"kind": "key", "scancode": "4", "anchor": "top-left", "x": 208, "y": 28, "size": 52},
+        {"kind": "key", "scancode": "LCtrl", "label": "CTRL", "anchor": "top-left", "x": 28, "y": 88, "size": 52},
+        {"kind": "toggle", "target": "commands", "label": "HIDE", "label_off": "SHOW", "anchor": "top-right", "x": 28, "y": 28, "w": 82, "h": 36}
+      ]
+    }
+  ]
+}
