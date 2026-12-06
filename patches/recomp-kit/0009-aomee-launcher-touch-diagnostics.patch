@@ -1,3 +1,447 @@
+diff --git a/host/controls/router.cpp b/host/controls/router.cpp
+index f754b07..82be945 100644
+--- a/host/controls/router.cpp
++++ b/host/controls/router.cpp
+@@ -80,7 +80,9 @@ void Router::key_down(const Control &c, uint64_t now_ns, ControlsSink &sink) {
+         for (const KeypadKeyEvent &e : events)
+             sink.key(e.scancode, e.down);
+     } else {
+-        sink.key(c.scancode, true);
++        unsigned &holders = key_holders_[c.scancode];
++        if (holders++ == 0)
++            sink.key(c.scancode, true);
+     }
+ }
+ 
+@@ -91,6 +93,12 @@ void Router::key_up(const Control &c, uint64_t now_ns, ControlsSink &sink) {
+         for (const KeypadKeyEvent &e : events)
+             sink.key(e.scancode, e.down);
+     } else {
++        auto it = key_holders_.find(c.scancode);
++        if (it == key_holders_.end())
++            return;
++        if (--it->second != 0)
++            return;
++        key_holders_.erase(it);
+         sink.key(c.scancode, false);
+         std::vector<KeypadKeyEvent> events;
+         modifiers_.key_lifted(now_ns, &events);
+@@ -106,7 +114,11 @@ void Router::key_cancel(const Control &c, ControlsSink &sink) {
+         for (const KeypadKeyEvent &e : events)
+             sink.key(e.scancode, e.down);
+     } else {
+-        sink.key(c.scancode, false); // no key_lifted: a cancelled key releases nothing else
++        auto it = key_holders_.find(c.scancode);
++        if (it != key_holders_.end() && --it->second == 0) {
++            key_holders_.erase(it);
++            sink.key(c.scancode, false);
++        }
+     }
+ }
+ 
+@@ -325,8 +337,8 @@ void Router::cancel_all(ControlsSink &sink) {
+             continue;
+         set_pressed(o.group, o.control, false);
+         const Control &c = layout_->groups[o.group].controls[o.control];
+-        if (c.kind == Kind::Key && !keypad_is_modifier(c.scancode))
+-            sink.key(c.scancode, false);
++        if (c.kind == Kind::Key)
++            key_cancel(c, sink);
+         else if (c.kind == Kind::Dpad)
+             states_[o.group][o.control].hat = 0;
+         else if (c.kind == Kind::Stick)
+diff --git a/host/controls/router.h b/host/controls/router.h
+index bf924bd..9f66cbe 100644
+--- a/host/controls/router.h
++++ b/host/controls/router.h
+@@ -103,19 +103,13 @@ class Router {
+     // control): gates a Button/Key's drawn `pressed` (stays true while any
+     // owner remains) and a Stick/Dpad's single-owner claim.
+     bool has_owner(int group, int control) const;
+-    // Down on a Key control: modifiers go through modifiers_; anything else
+-    // is a plain sink.key(scancode, true).
++    // A scancode is emitted down for its first owning finger and up for its
++    // last, including fingers held on distinct controls remapped to one key.
+     void key_down(const Control &c, uint64_t now_ns, ControlsSink &sink);
+-    // Up on a Key control: modifiers release through modifiers_; anything
+-    // else is sink.key(scancode, false) followed by key_lifted(). Legacy
+-    // quirk, ported as-is from host/sdl/main.cpp's g_keypad_fingers map: the
+-    // sink's key event is not reference-counted across the fingers that
+-    // land on it, so if two fingers land on the same key, either one
+-    // lifting sends key(false), and the other's later lift sends it again
+-    // (only the drawn `pressed` state is reference-counted, via has_owner).
++    // Modifiers release through modifiers_; regular keys release only after
++    // the final owner lifts, then notify the modifier latch.
+     void key_up(const Control &c, uint64_t now_ns, ControlsSink &sink);
+-    // Cancel on a Key control: modifiers cancel through modifiers_ (no
+-    // latch survives); anything else is sink.key(scancode, false) alone.
++    // Cancel releases this key owner without latching a modifier chord.
+     void key_cancel(const Control &c, ControlsSink &sink);
+     // Rebuilds pad_ from every currently-owned Button/Dpad/Stick control.
+     void recompute_pad();
+@@ -126,6 +120,7 @@ class Router {
+     bool enabled_ = true;
+     bool toggles_only_ = false;
+     std::map<int64_t, Owned> fingers_;
++    std::map<int, unsigned> key_holders_;
+     std::vector<std::vector<ControlState>> states_; // sized from layout_
+     KeypadModifiers modifiers_;
+     uint32_t generation_ = 0;
+diff --git a/host/gpu/tests/gpu_contract_tests.cpp b/host/gpu/tests/gpu_contract_tests.cpp
+index 8dab5c4..f70cd0f 100644
+--- a/host/gpu/tests/gpu_contract_tests.cpp
++++ b/host/gpu/tests/gpu_contract_tests.cpp
+@@ -7,6 +7,8 @@
+ #include "../../../platform/os.h"
+ #include "../gpu_factory.h"
+ #include <algorithm>
++#include <chrono>
++#include <condition_variable>
+ 
+ #include <math.h>
+ #include <mutex>
+@@ -136,14 +138,24 @@ static void test_clear_and_compositor_draw() {
+     d->set_sampler(cb, Stage::Fragment, 0, SamplerState{});
+     d->draw(cb, Primitive::TriangleStrip, 0, 4);
+     d->end_render_pass(cb);
++    std::mutex callback_mutex;
++    std::condition_variable callback_done;
++    bool callback_arrived = false;
+     bool completed = false;
+     double gpu_ms = -1;
+     d->on_complete(cb, [&](CommandStatus s, double ms) {
++        std::lock_guard lock(callback_mutex);
+         completed = s == CommandStatus::Completed;
+         gpu_ms = ms;
++        callback_arrived = true;
++        callback_done.notify_one();
+     });
+     d->commit(cb);
+     d->wait(cb);
++    {
++        std::unique_lock lock(callback_mutex);
++        CHECK(callback_done.wait_for(lock, std::chrono::seconds(5), [&] { return callback_arrived; }));
++    }
+     CHECK(completed);
+     CHECK(gpu_ms >= 0);
+     CHECK(d->status(cb) == CommandStatus::Completed);
+diff --git a/host/headless_main.cpp b/host/headless_main.cpp
+index adee6b3..742b834 100644
+--- a/host/headless_main.cpp
++++ b/host/headless_main.cpp
+@@ -71,6 +71,7 @@ double g_max_seconds = 180.0;
+ uint32_t g_frame_every = 10;
+ std::string g_frames_dir = "build/recomp/frames";
+ bool g_activate = true;
++bool g_require_d3d_draws = false;
+ 
+ // --- run state -------------------------------------------------------------
+ uint32_t g_present_count = 0; // host_present calls
+@@ -536,8 +537,8 @@ void print_report(FILE *out, bool abnormal) {
+                g_mode_sets, g_mode_sets == 1 ? "" : "s");
+     else
+         printf("display mode:       never set\n");
+-    printf("renderer path:      %s (scenes %u, draws %u, clears %u, textures %u)\n",
+-           g_d3d_draws ? "Direct3D device drew"
++    printf("D3D command stream: %s (scenes %u, draw commands %u, clears %u, textures %u)\n",
++           g_d3d_draws ? "draw commands observed"
+                        : (g_d3d_scenes ? "Direct3D device created, no draws"
+                                        : "DirectDraw only, no Direct3D draws"),
+            g_d3d_scenes, g_d3d_draws, g_d3d_clears, g_d3d_textures);
+@@ -606,6 +607,8 @@ int main(int argc, char **argv) {
+         g_max_seconds = strtod(v, nullptr);
+     if (const char *v = recomp_env("FRAME_EVERY"))
+         g_frame_every = (uint32_t)strtoul(v, nullptr, 0);
++    if (const char *v = recomp_env("REQUIRE_D3D_DRAWS"))
++        g_require_d3d_draws = *v && strcmp(v, "0") != 0;
+     if (const char *v = recomp_env("FRAMES"))
+         g_frames_dir = v;
+     if (recomp_env("NO_ACTIVATE"))
+@@ -665,5 +668,7 @@ int main(int argc, char **argv) {
+         return 1;
+     if (!g_seen_max_nonbg)
+         return 4;
++    if (g_require_d3d_draws && !g_d3d_draws)
++        return 5;
+     return 0;
+ }
+diff --git a/host/input_touch.cpp b/host/input_touch.cpp
+index 59b89d9..c0582f4 100644
+--- a/host/input_touch.cpp
++++ b/host/input_touch.cpp
+@@ -31,6 +31,29 @@ void key_tap(std::vector<TouchAction> *out, int scancode) {
+     a.down = false;
+     out->push_back(a);
+ }
++void pan_keys(std::vector<TouchAction> *out, double *acc_x, double *acc_y, double dx, double dy) {
++    *acc_x += dx;
++    *acc_y += dy;
++    while (fabs(*acc_x) >= kTouchPanStep || fabs(*acc_y) >= kTouchPanStep) {
++        if (fabs(*acc_x) >= fabs(*acc_y)) {
++            key_tap(out, *acc_x > 0 ? SDL_SCANCODE_RIGHT : SDL_SCANCODE_LEFT);
++            *acc_x -= *acc_x > 0 ? kTouchPanStep : -kTouchPanStep;
++        } else {
++            key_tap(out, *acc_y > 0 ? SDL_SCANCODE_DOWN : SDL_SCANCODE_UP);
++            *acc_y -= *acc_y > 0 ? kTouchPanStep : -kTouchPanStep;
++        }
++    }
++}
++void wheel(std::vector<TouchAction> *out, int steps, double x, double y) {
++    if (!steps)
++        return;
++    TouchAction a;
++    a.kind = TouchAction::Wheel;
++    a.wheel = steps;
++    a.x = x;
++    a.y = y;
++    out->push_back(a);
++}
+ double dist(double ax, double ay, double bx, double by) {
+     return hypot(ax - bx, ay - by);
+ }
+@@ -174,9 +197,14 @@ void TouchMapper::release_held(std::vector<TouchAction> *out) {
+ void TouchMapper::reset_gesture() {
+     max_fingers_ = 0;
+     dragging_ = false;
++    camera_panning_ = false;
++    multi_moved_ = false;
++    multi_gesture_ = MultiGesture::Undecided;
+     long_fired_ = false;
+-    middle_held_ = false;
+     pan_acc_x_ = pan_acc_y_ = 0;
++    pinch_log_acc_ = 0;
++    pinch_total_log_ = 0;
++    pinch_start_span_ = 0;
+ }
+ 
+ void TouchMapper::finger_down(TouchPoint p, uint64_t now, std::vector<TouchAction> *out) {
+@@ -200,66 +228,112 @@ void TouchMapper::finger_down(TouchPoint p, uint64_t now, std::vector<TouchActio
+             button(out, 0, false, fingers_[0].x, fingers_[0].y);
+             dragging_ = false;
+         }
+-        if (middle_held_) {
+-            button(out, 2, false, fingers_[0].x, fingers_[0].y);
+-            middle_held_ = false;
+-        }
+         pan_cx_ = centroid_x();
+         pan_cy_ = centroid_y();
++        pan_start_x_ = pan_cx_;
++        pan_start_y_ = pan_cy_;
+         pan_acc_x_ = pan_acc_y_ = 0;
+         tap2_x_ = pan_cx_;
+         tap2_y_ = pan_cy_;
++        multi_moved_ = dist(fingers_[0].x0, fingers_[0].y0, fingers_[0].x, fingers_[0].y) >
++                       kTouchTapTravel;
++        pinch_log_acc_ = 0;
++        pinch_total_log_ = 0;
++        pinch_start_span_ = dist(fingers_[0].x, fingers_[0].y, fingers_[1].x, fingers_[1].y);
+     }
+ }
+ 
+-void TouchMapper::finger_motion(TouchPoint p, uint64_t, std::vector<TouchAction> *out) {
++void TouchMapper::finger_motion(TouchPoint p, uint64_t now, std::vector<TouchAction> *out) {
++    double dx = 0, dy = 0;
++    const double previous_span = fingers_.size() == 2
++                                     ? dist(fingers_[0].x, fingers_[0].y, fingers_[1].x,
++                                            fingers_[1].y)
++                                     : 0;
+     for (Finger &f : fingers_)
+         if (f.id == p.id) {
++            dx = p.x - f.x;
++            dy = p.y - f.y;
+             f.x = p.x;
+             f.y = p.y;
++            if (dist(f.x0, f.y0, f.x, f.y) > kTouchTapTravel)
++                multi_moved_ = true;
+         }
+     if (fingers_.size() == 1 && max_fingers_ == 1) {
+         Finger &f = fingers_[0];
+-        if (middle_held_) {
+-            motion(out, f.x, f.y, false); // wheel-button drag: deltas only
+-            return;
+-        }
+         if (long_fired_) {
+-            // A drag after the long press scrolls the map the way the game's
+-            // own wheel-button drag does. The press point was placed already.
+             if (dist(f.x0, f.y0, f.x, f.y) > kTouchTapTravel) {
+-                middle_held_ = true;
+-                snapped_ = false;
+-                button(out, 2, true, f.x0, f.y0);
+-                motion(out, f.x, f.y, false);
++                // A hold followed by movement selects a box; a stationary
++                // long press remains a context click when the finger lifts.
++                if (!dragging_) {
++                    dragging_ = true;
++                    snapped_ = false;
++                    place(out, f.x0, f.y0);
++                    button(out, 0, true, placed_x_, placed_y_);
++                }
++                place(out, f.x, f.y);
+             }
+             return;
+         }
+-        if (!dragging_ && dist(f.x0, f.y0, f.x, f.y) > kTouchTapTravel) {
+-            dragging_ = true;
+-            place(out, f.x0, f.y0);
+-            const double px = out->back().x, py = out->back().y;
+-            button(out, 0, true, px, py);
++        if (!dragging_ && !camera_panning_ && dist(f.x0, f.y0, f.x, f.y) > kTouchTapTravel) {
++            if (now - f.t0 >= kTouchBoxHoldNs) {
++                dragging_ = true;
++                place(out, f.x0, f.y0);
++                const double px = out->back().x, py = out->back().y;
++                button(out, 0, true, px, py);
++            } else {
++                camera_panning_ = true;
++                pan_acc_x_ = pan_acc_y_ = 0;
++            }
+         }
+-        if (dragging_)
++        if (camera_panning_)
++            pan_keys(out, &pan_acc_x_, &pan_acc_y_, dx, dy);
++        else if (dragging_)
+             place(out, f.x, f.y);
+         return;
+     }
+     if (fingers_.size() == 2 && max_fingers_ == 2) {
+         const double cx = centroid_x(), cy = centroid_y();
+-        pan_acc_x_ += cx - pan_cx_;
+-        pan_acc_y_ += cy - pan_cy_;
+-        pan_cx_ = cx;
+-        pan_cy_ = cy;
+-        while (fabs(pan_acc_x_) >= kTouchPanStep || fabs(pan_acc_y_) >= kTouchPanStep) {
+-            if (fabs(pan_acc_x_) >= fabs(pan_acc_y_)) {
+-                key_tap(out, pan_acc_x_ > 0 ? SDL_SCANCODE_RIGHT : SDL_SCANCODE_LEFT);
+-                pan_acc_x_ -= pan_acc_x_ > 0 ? kTouchPanStep : -kTouchPanStep;
+-            } else {
+-                key_tap(out, pan_acc_y_ > 0 ? SDL_SCANCODE_DOWN : SDL_SCANCODE_UP);
+-                pan_acc_y_ -= pan_acc_y_ > 0 ? kTouchPanStep : -kTouchPanStep;
++        const double span = dist(fingers_[0].x, fingers_[0].y, fingers_[1].x, fingers_[1].y);
++        const double start_dx = fingers_[1].x0 - fingers_[0].x0;
++        const double start_dy = fingers_[1].y0 - fingers_[0].y0;
++        const double start_length = hypot(start_dx, start_dy);
++        const double unit_x = start_length > 0 ? start_dx / start_length : 0;
++        const double unit_y = start_length > 0 ? start_dy / start_length : 0;
++        const double radial0 = -((fingers_[0].x - fingers_[0].x0) * unit_x +
++                                 (fingers_[0].y - fingers_[0].y0) * unit_y);
++        const double radial1 = (fingers_[1].x - fingers_[1].x0) * unit_x +
++                               (fingers_[1].y - fingers_[1].y0) * unit_y;
++        const bool pinch_motion = (radial0 > 2.0 && radial1 > 2.0) ||
++                                  (radial0 < -2.0 && radial1 < -2.0);
++        const bool was_undecided = multi_gesture_ == MultiGesture::Undecided;
++        if (previous_span > 0 && span > 0) {
++            const double log_delta = log(span / previous_span);
++            pinch_total_log_ += log_delta;
++            const double pan_x = cx - pan_start_x_, pan_y = cy - pan_start_y_;
++            const double pan_ratio = hypot(pan_x, pan_y) / kTouchTapTravel;
++            const double pinch_ratio = fabs(pinch_total_log_) / kTouchPinchLogStep;
++            if (multi_gesture_ == MultiGesture::Undecided &&
++                (pan_ratio >= 1.0 || (pinch_motion && pinch_ratio >= 1.0)))
++                multi_gesture_ = pinch_motion && pinch_ratio > pan_ratio ? MultiGesture::Pinch
++                                                                         : MultiGesture::Pan;
++
++            if (multi_gesture_ == MultiGesture::Pinch) {
++                pinch_log_acc_ = pinch_total_log_;
++                const int steps = int(pinch_log_acc_ / kTouchPinchLogStep);
++                if (steps) {
++                    wheel(out, steps, cx, cy);
++                    pinch_log_acc_ -= steps * kTouchPinchLogStep;
++                    pinch_total_log_ = pinch_log_acc_;
++                }
+             }
+         }
++        if (multi_gesture_ == MultiGesture::Pan) {
++            const double dx = was_undecided ? cx - pan_start_x_ : cx - pan_cx_;
++            const double dy = was_undecided ? cy - pan_start_y_ : cy - pan_cy_;
++            pan_keys(out, &pan_acc_x_, &pan_acc_y_, dx, dy);
++        }
++        pan_cx_ = cx;
++        pan_cy_ = cy;
+     }
+ }
+ 
+@@ -277,10 +351,7 @@ void TouchMapper::finger_up(TouchPoint p, uint64_t now, std::vector<TouchAction>
+         return; // the gesture ends when the last finger lifts
+     const bool moved = dist(lifted.x0, lifted.y0, lifted.x, lifted.y) > kTouchTapTravel;
+     if (max_fingers_ == 1) {
+-        if (middle_held_) {
+-            motion(out, lifted.x, lifted.y, false);
+-            button(out, 2, false, lifted.x, lifted.y);
+-        } else if (dragging_) {
++        if (dragging_) {
+             place(out, lifted.x, lifted.y);
+             const double px = out->back().x, py = out->back().y;
+             button(out, 0, false, px, py);
+@@ -293,7 +364,8 @@ void TouchMapper::finger_up(TouchPoint p, uint64_t now, std::vector<TouchAction>
+             click(out, 0, lifted.x, lifted.y, now);
+         }
+         end_edge_hold(out);
+-    } else if (max_fingers_ == 2 && fabs(pan_acc_x_) < kTouchPanStep &&
++    } else if (max_fingers_ == 2 && multi_gesture_ == MultiGesture::Undecided && !multi_moved_ &&
++               fabs(pan_acc_x_) < kTouchPanStep &&
+                fabs(pan_acc_y_) < kTouchPanStep && !moved) {
+         // Right click between the two fingers, where the second one landed.
+         click(out, 1, tap2_x_, tap2_y_, now);
+@@ -317,8 +389,6 @@ void TouchMapper::finger_cancel(int64_t id, std::vector<TouchAction> *out) {
+     // release at the origin would put the game's cursor there.
+     if (dragging_)
+         button(out, 0, false, placed_x_, placed_y_);
+-    if (middle_held_)
+-        button(out, 2, false, placed_x_, placed_y_);
+     end_edge_hold(out);
+     reset_gesture();
+ }
+@@ -329,8 +399,6 @@ void TouchMapper::cancel_all(std::vector<TouchAction> *out) {
+         release_held(out);
+     if (dragging_)
+         button(out, 0, false, placed_x_, placed_y_);
+-    if (middle_held_)
+-        button(out, 2, false, placed_x_, placed_y_);
+     fingers_.clear();
+     end_edge_hold(out);
+     reset_gesture();
+diff --git a/host/input_touch.h b/host/input_touch.h
+index 012ab66..7d0d5c6 100644
+--- a/host/input_touch.h
++++ b/host/input_touch.h
+@@ -11,8 +11,10 @@
+ 
+ // Gesture thresholds, in window points and nanoseconds.
+ constexpr double kTouchTapTravel = 20.0; // a resting finger drifts a few points
++constexpr uint64_t kTouchBoxHoldNs = 250ull * 1000000ull;
+ constexpr uint64_t kTouchLongPressNs = 350ull * 1000000ull;
+ constexpr double kTouchPanStep = 24.0;
++constexpr double kTouchPinchLogStep = 0.11332868530700318; // log(1.12)
+ // Place a tap before pressing so a frame can sample the new cursor position.
+ // Without presented-frame counts, wait this long before emitting the press.
+ constexpr uint64_t kTouchPressDelayNs = 60ull * 1000000ull;
+@@ -118,6 +120,7 @@ class TouchMapper {
+     }
+ 
+   private:
++    enum class MultiGesture { Undecided, Pan, Pinch };
+     struct Finger {
+         int64_t id;
+         double x0, y0, x, y;
+@@ -126,11 +129,16 @@ class TouchMapper {
+     std::vector<Finger> fingers_; // currently down, in order of arrival
+     int max_fingers_ = 0;         // most fingers down during this gesture
+     bool dragging_ = false;       // one-finger drag in progress (left held)
++    bool camera_panning_ = false; // quick one-finger drag, translated to camera arrows
++    bool multi_moved_ = false;    // any tracked finger moved: suppress a context click
++    MultiGesture multi_gesture_ = MultiGesture::Undecided;
+     bool long_fired_ = false;     // the finger has rested for the long-press time
+-    bool middle_held_ = false;    // a drag after the long press: wheel button down
+     bool text_input_ = false;
+-    double pan_cx_ = 0, pan_cy_ = 0, pan_acc_x_ = 0, pan_acc_y_ = 0;
++    double pan_cx_ = 0, pan_cy_ = 0, pan_start_x_ = 0, pan_start_y_ = 0;
++    double pan_acc_x_ = 0, pan_acc_y_ = 0, pinch_total_log_ = 0;
+     double tap2_x_ = 0, tap2_y_ = 0; // a two-finger tap right-clicks here
++    double pinch_log_acc_ = 0; // accumulated relative distance until one guest wheel step
++    double pinch_start_span_ = 0;
+     double bounds_w_ = 0, bounds_h_ = 0;
+     double origin_x_ = 0, origin_y_ = 0;
+     double inset_l_ = 0, inset_t_ = 0, inset_r_ = 0, inset_b_ = 0;
 diff --git a/host/launcher/launcher_canvas.cpp b/host/launcher/launcher_canvas.cpp
 index d378e00..fbef3a1 100644
 --- a/host/launcher/launcher_canvas.cpp
@@ -69,17 +513,50 @@ index e174a03..bcfca82 100644
  
  // The glyph table the settings page uses (mods/font6x8.cpp).
 diff --git a/host/launcher/launcher_platform_android.cpp b/host/launcher/launcher_platform_android.cpp
-index e86d382..7d9c4fe 100644
+index e86d382..5eb64d9 100644
 --- a/host/launcher/launcher_platform_android.cpp
 +++ b/host/launcher/launcher_platform_android.cpp
-@@ -173,6 +173,7 @@ class AndroidPlatform final : public Platform {
+@@ -170,9 +170,18 @@ class AndroidPlatform final : public Platform {
+         i.can_pick_folder = true;
+         i.can_pick_zip = true;
+         i.can_open_folder = false;
++        i.can_diagnostics = true;
          i.touch = true;
          i.import_root = external_ + "/game";
          i.profile_dir = host_layout().profile_dir;
 +        i.launcher_background = external_ + "/launcher/aomee-launcher-background.bmp";
++        JNIEnv *e = env();
++        jmethodID version =
++            e->GetStaticMethodID(g_activity, "launcherVersionName", "()Ljava/lang/String;");
++        auto version_name = static_cast<jstring>(e->CallStaticObjectMethod(g_activity, version));
++        i.build_version = cstr(e, version_name);
++        if (version_name)
++            e->DeleteLocalRef(version_name);
          i.drop_hint = "Or copy the game folder from a computer over USB into " + external_ +
                        " (any folder name), then open the app again.";
          return i;
+@@ -287,6 +296,21 @@ class AndroidPlatform final : public Platform {
+         e->CallStaticVoidMethod(g_activity, m, u);
+         e->DeleteLocalRef(u);
+     }
++    bool share_diagnostics() override {
++        JNIEnv *e = env();
++        jmethodID method = e->GetStaticMethodID(g_activity, "launcherShareDiagnostics", "()Z");
++        return e->CallStaticBooleanMethod(g_activity, method) == JNI_TRUE;
++    }
++    bool copy_logs() override {
++        JNIEnv *e = env();
++        jmethodID method = e->GetStaticMethodID(g_activity, "launcherCopyLogs", "()Z");
++        return e->CallStaticBooleanMethod(g_activity, method) == JNI_TRUE;
++    }
++    bool clear_logs() override {
++        JNIEnv *e = env();
++        jmethodID method = e->GetStaticMethodID(g_activity, "launcherClearLogs", "()Z");
++        return e->CallStaticBooleanMethod(g_activity, method) == JNI_TRUE;
++    }
+     void import_activity(bool active, const Progress *progress) override {
+         // The notification at most every half second.
+         const uint64_t now = SDL_GetTicks();
 diff --git a/host/launcher/launcher_sdl.cpp b/host/launcher/launcher_sdl.cpp
 index 9631048..4c7987f 100644
 --- a/host/launcher/launcher_sdl.cpp
@@ -119,7 +596,7 @@ index 9631048..4c7987f 100644
      uint64_t last = SDL_GetTicksNS();
      bool redraw = true;
 diff --git a/host/launcher/launcher_ui.cpp b/host/launcher/launcher_ui.cpp
-index f7ddae4..a31e41e 100644
+index f7ddae4..5e3b14c 100644
 --- a/host/launcher/launcher_ui.cpp
 +++ b/host/launcher/launcher_ui.cpp
 @@ -52,16 +52,17 @@ std::string human_bytes(uint64_t bytes) {
@@ -150,7 +627,96 @@ index f7ddae4..a31e41e 100644
  
  // A path as the player would say it: under the home folder as "~/...".
  std::string display(const std::string &path) {
-@@ -791,6 +792,10 @@ void Launcher::draw(Canvas &c, int s) {
+@@ -233,6 +234,9 @@ void Launcher::rebuild() {
+                     add(kUseCandidate + int(i), "Import " + shorten(display(found_[i]), 40));
+         }
+         add(kManage, "Manage...");
++        if (info_.can_diagnostics)
++            add(kDiagnostics, "Diagnostics...");
++        add(kAbout, "About");
+         if (!spec_.store_url.empty() && status_.state == State::NotFound)
+             add(kStore, "Where to get the game");
+         add(kQuit, "Quit");
+@@ -249,6 +253,15 @@ void Launcher::rebuild() {
+             add(kOpenFolder + 1000, "Open saves folder");
+         add(kBack, "Back");
+         break;
++    case Screen::Diagnostics:
++        add(kShareDiagnostics, "Share Diagnostics ZIP");
++        add(kCopyLogs, "Copy Logs");
++        add(kClearLogs, confirm_clear_logs_ ? "Clear Logs - press again" : "Clear Logs");
++        add(kBack, "Back");
++        break;
++    case Screen::About:
++        add(kBack, "Back");
++        break;
+     case Screen::Importing:
+         add(kCancel, "Cancel");
+         break;
+@@ -483,6 +496,36 @@ void Launcher::activate(int id) {
+         focus_ = 0;
+         rebuild();
+         break;
++    case kDiagnostics:
++        screen_ = Screen::Diagnostics;
++        focus_ = 0;
++        confirm_clear_logs_ = false;
++        rebuild();
++        break;
++    case kAbout:
++        screen_ = Screen::About;
++        focus_ = 0;
++        rebuild();
++        break;
++    case kShareDiagnostics:
++        show(platform_.share_diagnostics()
++                 ? "Diagnostics ZIP is ready to share. Game files are not included."
++                 : "Diagnostics sharing is unavailable on this platform.");
++        break;
++    case kCopyLogs:
++        show(platform_.copy_logs() ? "App logs copied to the clipboard."
++                                   : "Could not copy app logs.");
++        break;
++    case kClearLogs:
++        if (!confirm_clear_logs_) {
++            confirm_clear_logs_ = true;
++            rebuild();
++            break;
++        }
++        confirm_clear_logs_ = false;
++        show(platform_.clear_logs() ? "Saved app logs cleared."
++                                    : "Could not clear saved app logs.");
++        break;
+     case kExportSaves: {
+         auto weak = std::weak_ptr<Shared>(shared_);
+         Launcher *self = this;
+@@ -561,6 +604,7 @@ void Launcher::activate(int id) {
+     case kOk:
+         screen_ = Screen::Main;
+         focus_ = 0;
++        confirm_clear_logs_ = false;
+         rebuild();
+         break;
+     case kCancel:
+@@ -724,6 +768,17 @@ void Launcher::draw(Canvas &c, int s) {
+         detail = display(status_.root) + "\nMissing: " + missing;
+         break;
+     }
++    if (screen_ == Screen::Diagnostics) {
++        headline = "Diagnostics and logs";
++        detail = "Share a ZIP with startup, guest, graphics and import logs, device details and "
++                 "the last crash trace. Proprietary game files are never included.";
++    } else if (screen_ == Screen::About) {
++        headline = "Age of Mythology: Extended Edition";
++        detail = "Android ARM64 native recompilation\nBuild " +
++                 (info_.build_version.empty() ? "unknown" : info_.build_version) +
++                 "\nGame files are supplied by the player.\nRuntime: " +
++                 (status_.state == State::Ready ? "game files validated" : "waiting for game files");
++    }
+     case State::NotFound:
+         headline = "Game not found";
+         detail = info_.plays_in_place ? "Locate the folder " + spec_.title +
+@@ -791,6 +846,10 @@ void Launcher::draw(Canvas &c, int s) {
          c.fill(b.rect, !b.enabled                        ? kButtonOff
                         : (pressed_ == int(i) || focused) ? kButtonHot
                                                           : kButton);
@@ -162,22 +728,424 @@ index f7ddae4..a31e41e 100644
              c.frame(b.rect, std::max(1, s), kFocus);
          const std::string label = shorten(b.label, size_t(b.rect.w / (12 * s)));
 diff --git a/host/launcher/launcher_ui.h b/host/launcher/launcher_ui.h
-index 8b1b61b..6f7a474 100644
+index 8b1b61b..5bfc08d 100644
 --- a/host/launcher/launcher_ui.h
 +++ b/host/launcher/launcher_ui.h
-@@ -34,6 +34,7 @@ struct PlatformInfo {
+@@ -31,9 +31,12 @@ struct PlatformInfo {
+     bool can_pick_folder = true;
+     bool can_pick_zip = true;
+     bool can_open_folder = false;
++    bool can_diagnostics = false;
      bool touch = false;
      std::string import_root;  // where an import goes (<...>/game)
      std::string profile_dir;  // saves and settings
 +    std::string launcher_background; // optional RGBA image for the launcher canvas
++    std::string build_version;
      std::string folders_file; // remembered installs (desktop)
      std::string cache_file;   // verified digests of installs played in place
      std::string drop_hint;    // how else files can arrive ("copy it into ... with Finder")
+@@ -74,11 +77,14 @@ class Platform {
+     // pick_export's file has been written: hand it to the player (a share
+     // sheet, a document the player creates). Desktop wrote it in place.
+     virtual void export_ready(const Picked &) {}
++    virtual bool share_diagnostics() { return false; }
++    virtual bool copy_logs() { return false; }
++    virtual bool clear_logs() { return false; }
+     // The import copy runs on this thread; tests run it inline.
+     virtual void run_in_background(std::function<void()> work);
+ };
+ 
+-enum class Screen { Main, Manage, Importing, Message };
++enum class Screen { Main, Manage, Diagnostics, About, Importing, Message };
+ enum class Key { Up, Down, Left, Right, Next, Previous, Activate, Back };
+ 
+ enum Action : int {
+@@ -88,6 +94,11 @@ enum Action : int {
+     kLocate,
+     kCopyIntoApp,
+     kManage,
++    kDiagnostics,
++    kAbout,
++    kShareDiagnostics,
++    kCopyLogs,
++    kClearLogs,
+     kExportSaves,
+     kImportSaves,
+     kDeleteData,
+@@ -182,6 +193,7 @@ class Launcher {
+     int columns_ = 1; // Up and Down move a whole row
+     int pressed_ = -1;
+     bool finished_ = false, quit_ = false, dirty_ = true, confirm_delete_ = false;
++    bool confirm_clear_logs_ = false;
+     double countdown_ = 0;
+     std::string unplayable_;
+     Picked importing_;
+diff --git a/host/sdl/main.cpp b/host/sdl/main.cpp
+index 949cc68..9dcce7e 100644
+--- a/host/sdl/main.cpp
++++ b/host/sdl/main.cpp
+@@ -1851,6 +1851,7 @@ int main(int argc, char **argv) {
+     // packaged build can be checked on a machine with neither a display nor
+     // the game.
+     const char *exe_flag = nullptr;
++    bool cli_guest_run = false;
+     for (int i = 1; i < argc; ++i) {
+         if (strcmp(argv[i], "--version") == 0) {
+             printf(RECOMP_APP_NAME " %s (%s)\n", POP_RECOMP_VERSION, gpu::default_backend_name());
+@@ -1868,9 +1869,11 @@ int main(int argc, char **argv) {
+             exe_flag = argv[i] + 6;
+         else if (strcmp(argv[i], "--launcher") == 0)
+             continue; // launcher::requested reads it
++        else if (strcmp(argv[i], "--aomee-run") == 0)
++            cli_guest_run = true;
+         else {
+             fprintf(stderr, "usage: " RECOMP_APP_NAME " [--exe <" RECOMP_EXECUTABLE
+-                            ">] [--launcher] [--version] [--probe-layout]\n");
++                            ">] [--launcher] [--aomee-run] [--version] [--probe-layout]\n");
+             return 2;
+         }
+     }
+@@ -1988,11 +1991,11 @@ int main(int argc, char **argv) {
+     {
+         const bool mobile = !platform_ui_pointer_capture_supported();
+         const bool asked = launcher::requested(argc, argv);
+-        if (game.exe.empty() || asked || mobile) {
++        if (game.exe.empty() || asked || (mobile && !cli_guest_run)) {
+             auto platform = launcher::make_platform(g_window);
+             launcher::RunOptions options;
+             options.known = game.exe;
+-            options.auto_play = !game.exe.empty() && !asked && mobile ? 1.5 : 0;
++            options.auto_play = !game.exe.empty() && !asked && mobile && !cli_guest_run ? 1.5 : 0;
+             // A relative dump path is under the app's home (a device's container).
+             if (const char *dump = recomp_env("LAUNCHER_DUMP")) {
+                 options.dump_path = dump;
+diff --git a/host/tests/controls_tests.cpp b/host/tests/controls_tests.cpp
+index d7d1e23..6cc3f9c 100644
+--- a/host/tests/controls_tests.cpp
++++ b/host/tests/controls_tests.cpp
+@@ -905,7 +905,7 @@ static void test_router_cancel_all_releases_everything() {
+     const uint32_t gen = r.generation();
+ 
+     r.cancel_all(rec);
+-    CHECK((rec.calls == std::vector<std::string>{"k4-", "k225-"}));
++    CHECK((rec.calls == std::vector<std::string>{"k225-", "k4-"}));
+     CHECK(!r.owns(1) && !r.owns(2));
+     CHECK(r.lit() == 0);
+     CHECK(r.generation() != gen);
+@@ -982,12 +982,9 @@ static void test_router_finger_cancel_on_held_modifier() {
+     CHECK(r.generation() != gen);
+ }
+ 
+-// Legacy quirk, ported as-is from host/sdl/main.cpp's g_keypad_fingers map:
+-// a key's down/up events are not reference-counted across the fingers that
+-// land on it. Two fingers on the same key each drive their own down event,
+-// and either one lifting — not just the last one — releases the key; the
+-// other finger's later lift releases it again.
+-static void test_router_two_fingers_same_key_first_lift_releases() {
++// The B89 key latch behavior: multiple fingers holding the same scancode keep
++// one guest key-down active until the last finger releases it.
++static void test_router_two_fingers_same_key_release_once_on_last_lift() {
+     Layout l = keys_layout();
+     const Screen s = screen(1180, 820, 1.0);
+     Router r;
+@@ -999,16 +996,35 @@ static void test_router_two_fingers_same_key_first_lift_releases() {
+     center(l, 0, find_key(l, 0, kScanA), s, &ax, &ay);
+     CHECK(r.finger_down(1, ax, ay, 0, rec));
+     CHECK(r.finger_down(2, ax, ay, 0, rec));
+-    CHECK((rec.calls == std::vector<std::string>{"k4+", "tap", "k4+", "tap"}));
++    CHECK((rec.calls == std::vector<std::string>{"k4+", "tap", "tap"}));
++    rec.calls.clear();
++
++    CHECK(r.finger_up(1, 10, rec));
++    CHECK(rec.calls.empty()); // one finger still owns the held key
++    CHECK(r.owns(2));
+     rec.calls.clear();
+ 
+-    CHECK(r.finger_up(1, 10, rec)); // the first lift already releases the key
++    CHECK(r.finger_up(2, 20, rec)); // final owner releases the key
+     CHECK((rec.calls == std::vector<std::string>{"k4-"}));
+-    CHECK(r.owns(2)); // the second finger is still tracked, sitting on an already-released key
++}
++
++static void test_router_cancel_all_releases_shared_key_once() {
++    Layout l = keys_layout();
++    const Screen s = screen(1180, 820, 1.0);
++    Router r;
++    Rec rec;
++    r.set_layout(&l, rec);
++    r.set_screen(s);
++
++    double ax, ay;
++    center(l, 0, find_key(l, 0, kScanA), s, &ax, &ay);
++    CHECK(r.finger_down(1, ax, ay, 0, rec));
++    CHECK(r.finger_down(2, ax, ay, 0, rec));
+     rec.calls.clear();
+ 
+-    CHECK(r.finger_up(2, 20, rec)); // its own lift releases the key again
++    r.cancel_all(rec);
+     CHECK((rec.calls == std::vector<std::string>{"k4-"}));
++    CHECK(!r.owns(1) && !r.owns(2));
+ }
+ 
+ static void test_router_set_layout_null_disables_hit_testing() {
+@@ -4205,7 +4221,8 @@ int main(int argc, char **argv) {
+     test_router_set_layout_releases_held_key();
+     test_router_set_layout_releases_latched_modifier();
+     test_router_finger_cancel_on_held_modifier();
+-    test_router_two_fingers_same_key_first_lift_releases();
++    test_router_two_fingers_same_key_release_once_on_last_lift();
++    test_router_cancel_all_releases_shared_key_once();
+     test_router_set_layout_null_disables_hit_testing();
+     test_router_state_out_of_range_is_zero();
+     test_stick_output();
+diff --git a/host/tests/input_touch_tests.cpp b/host/tests/input_touch_tests.cpp
+index fecf3f9..b51c83f 100644
+--- a/host/tests/input_touch_tests.cpp
++++ b/host/tests/input_touch_tests.cpp
+@@ -202,7 +202,7 @@ static void test_long_press_is_right_click() {
+           !out[2].down);
+ }
+ 
+-static void test_long_press_then_drag_is_a_wheel_button_drag() {
++static void test_long_press_then_drag_is_box_selection() {
+     TouchMapper m;
+     std::vector<TouchAction> out;
+     m.finger_down({1, 50, 60}, 0, &out);
+@@ -211,20 +211,21 @@ static void test_long_press_then_drag_is_a_wheel_button_drag() {
+     m.finger_motion({1, 55, 62}, 400 * MS, &out);
+     CHECK(out.empty()); // still resting
+     m.finger_motion({1, 120, 90}, 500 * MS, &out);
+-    CHECK(out.size() == 2);
+-    CHECK(out[0].kind == TouchAction::Button && out[0].button == 2 && out[0].down &&
+-          out[0].x == 50 && out[0].y == 60);
+-    CHECK(out[1].kind == TouchAction::Motion && out[1].x == 120 && !out[1].place);
++    CHECK(out.size() == 3);
++    CHECK(out[0].kind == TouchAction::Motion && out[0].place && out[0].x == 50 && out[0].y == 60);
++    CHECK(out[1].kind == TouchAction::Button && out[1].button == 0 && out[1].down &&
++          out[1].x == 50 && out[1].y == 60);
++    CHECK(out[2].kind == TouchAction::Motion && out[2].place && out[2].x == 120 && out[2].y == 90);
+     out.clear();
+     m.finger_motion({1, 125, 92}, 600 * MS, &out);
+-    CHECK(out.size() == 1 && !out[0].place);
++    CHECK(out.size() == 1 && out[0].kind == TouchAction::Motion && out[0].place);
+     out.clear();
+     m.finger_up({1, 130, 95}, 900 * MS, &out);
+-    CHECK(out.size() == 2 && out[0].kind == TouchAction::Motion && !out[0].place &&
+-          out[1].kind == TouchAction::Button && out[1].button == 2 && !out[1].down);
++    CHECK(out.size() == 2 && out[0].kind == TouchAction::Motion && out[0].place &&
++          out[1].kind == TouchAction::Button && out[1].button == 0 && !out[1].down);
+     out.clear();
+     m.tick(2000 * MS, &out);
+-    CHECK(out.empty()); // no right click after a drag
++    CHECK(out.empty()); // selection drag must not turn into an extra right click
+ }
+ 
+ static void test_edge_hold_scrolls_then_moves_the_cursor_inside() {
+@@ -282,17 +283,91 @@ static void test_drag_is_left_drag() {
+     m.finger_down({1, 10, 10}, 0, &out);
+     m.finger_motion({1, 20, 10}, 20 * MS, &out);
+     CHECK(out.empty()); // under the travel threshold
+-    m.finger_motion({1, 45, 10}, 40 * MS, &out);
++    m.finger_motion({1, 45, 10}, 300 * MS, &out);
+     CHECK(out.size() == 3); // Motion to start, Button down, Motion to here
+     CHECK(out[0].kind == TouchAction::Motion && out[0].x == 10 && out[0].place);
+     CHECK(out[1].kind == TouchAction::Button && out[1].button == 0 && out[1].down);
+     CHECK(out[2].kind == TouchAction::Motion && out[2].x == 45);
+     out.clear();
+-    m.finger_up({1, 55, 10}, 60 * MS, &out);
++    m.finger_up({1, 55, 10}, 320 * MS, &out);
+     CHECK(out.size() == 2 && out[0].kind == TouchAction::Motion &&
+           out[1].kind == TouchAction::Button && !out[1].down);
+ }
+ 
++static void test_quick_drag_pans_without_issuing_a_game_click() {
++    TouchMapper m;
++    std::vector<TouchAction> out;
++    m.finger_down({1, 100, 100}, 0, &out);
++    m.finger_motion({1, 130, 100}, 80 * MS, &out);
++    CHECK(out.size() == 2 && out[0].kind == TouchAction::Key &&
++          out[0].scancode == SDL_SCANCODE_RIGHT && out[0].down &&
++          out[1].kind == TouchAction::Key && !out[1].down);
++    out.clear();
++    m.finger_up({1, 130, 100}, 100 * MS, &out);
++    CHECK(out.empty()); // the pan ends without a left or right click
++}
++
++static void test_pinch_zoom_uses_the_guest_mouse_wheel_path() {
++    TouchMapper m;
++    std::vector<TouchAction> out;
++    m.finger_down({1, 100, 100}, 0, &out);
++    m.finger_down({2, 200, 100}, 10 * MS, &out);
++    m.finger_motion({1, 85, 100}, 30 * MS, &out);
++    m.finger_motion({2, 215, 100}, 40 * MS, &out);
++    CHECK(out.size() == 1 && out[0].kind == TouchAction::Wheel && out[0].wheel == 2 &&
++          out[0].x == 150 && out[0].y == 100);
++    out.clear();
++    m.finger_up({2, 215, 100}, 50 * MS, &out);
++    m.finger_up({1, 100, 100}, 60 * MS, &out);
++    CHECK(out.empty()); // a pinch is never mistaken for a two-finger context click
++}
++
++static void test_small_pinch_suppresses_two_finger_context_click() {
++    TouchMapper m;
++    std::vector<TouchAction> out;
++    m.finger_down({1, 100, 100}, 0, &out);
++    m.finger_down({2, 200, 100}, 10 * MS, &out);
++    m.finger_motion({1, 93.5, 100}, 30 * MS, &out);
++    m.finger_motion({2, 206.5, 100}, 40 * MS, &out);
++    CHECK(out.size() == 1 && out[0].kind == TouchAction::Wheel && out[0].wheel == 1);
++    out.clear();
++    m.finger_up({2, 206.5, 100}, 50 * MS, &out);
++    m.finger_up({1, 100, 100}, 60 * MS, &out);
++    CHECK(out.empty()); // a small pinch never turns into a right-click
++}
++
++static void test_held_drag_selects_even_after_long_press_timeout() {
++    TouchMapper m;
++    std::vector<TouchAction> out;
++    m.finger_down({1, 100, 100}, 0, &out);
++    m.tick(400 * MS, &out);
++    CHECK(out.size() == 1 && out[0].kind == TouchAction::Motion);
++    out.clear();
++    m.finger_motion({1, 130, 100}, 500 * MS, &out);
++    CHECK(out.size() == 3 && out[0].kind == TouchAction::Motion &&
++          out[1].kind == TouchAction::Button && out[1].button == 0 && out[1].down &&
++          out[2].kind == TouchAction::Motion);
++    out.clear();
++    m.finger_motion({1, 150, 110}, 520 * MS, &out);
++    CHECK(out.size() == 1 && out[0].kind == TouchAction::Motion);
++    out.clear();
++    m.finger_up({1, 150, 110}, 540 * MS, &out);
++    CHECK(out.size() == 2 && out[0].kind == TouchAction::Motion &&
++          out[1].kind == TouchAction::Button && out[1].button == 0 && !out[1].down);
++}
++
++static void test_pinch_does_not_also_pan_camera() {
++    TouchMapper m;
++    std::vector<TouchAction> out;
++    m.finger_down({1, 100, 100}, 0, &out);
++    m.finger_down({2, 200, 100}, 10 * MS, &out);
++    m.finger_motion({1, 85, 100}, 30 * MS, &out);
++    m.finger_motion({2, 245, 100}, 40 * MS, &out);
++    CHECK(!out.empty());
++    for (const TouchAction &a : out)
++        CHECK(a.kind == TouchAction::Wheel);
++}
++
+ static void test_two_finger_drag_pans_with_arrows() {
+     TouchMapper m;
+     std::vector<TouchAction> out;
+@@ -445,7 +520,9 @@ static void test_a_cancelled_drag_releases_where_it_was() {
+     m.set_bounds(1000, 800);
+     std::vector<TouchAction> out;
+     m.finger_down({1, 500, 400}, 0, &out);
+-    m.finger_motion({1, 540, 400}, 50 * MS, &out); // beyond the tap travel: a drag
++    m.tick(360 * MS, &out); // a stationary hold arms box selection
++    out.clear();
++    m.finger_motion({1, 540, 400}, 400 * MS, &out); // held first, then moved: a selection drag
+     CHECK(out.size() == 3 && out[1].kind == TouchAction::Button && out[1].down);
+     out.clear();
+     m.finger_cancel(1, &out);
+@@ -453,7 +530,9 @@ static void test_a_cancelled_drag_releases_where_it_was() {
+           out[0].x == 540 && out[0].y == 400);
+     out.clear();
+     m.finger_down({2, 300, 300}, 1000 * MS, &out);
+-    m.finger_motion({2, 300, 350}, 1050 * MS, &out);
++    m.tick(1360 * MS, &out);
++    out.clear();
++    m.finger_motion({2, 300, 350}, 1400 * MS, &out);
+     out.clear();
+     m.cancel_all(&out);
+     CHECK(out.size() == 1 && out[0].kind == TouchAction::Button && !out[0].down &&
+@@ -535,12 +614,17 @@ int main() {
+     test_tap_is_left_click();
+     test_a_new_finger_releases_a_held_click_first();
+     test_long_press_is_right_click();
+-    test_long_press_then_drag_is_a_wheel_button_drag();
++    test_long_press_then_drag_is_box_selection();
+     test_edge_hold_scrolls_then_moves_the_cursor_inside();
+     test_tap_near_an_edge_clicks_at_the_finger();
+     test_no_bounds_means_no_snapping();
+     test_origin_moves_the_edges_onto_the_game_rectangle();
+     test_drag_is_left_drag();
++    test_quick_drag_pans_without_issuing_a_game_click();
++    test_pinch_zoom_uses_the_guest_mouse_wheel_path();
++    test_small_pinch_suppresses_two_finger_context_click();
++    test_held_drag_selects_even_after_long_press_timeout();
++    test_pinch_does_not_also_pan_camera();
+     test_two_finger_drag_pans_with_arrows();
+     test_two_finger_tap_is_right_click_three_is_f10_four_toggles_keyboard();
+     test_second_finger_cancels_pending_tap();
 diff --git a/host/tests/launcher_tests.cpp b/host/tests/launcher_tests.cpp
-index f5bb153..a71dc88 100644
+index f5bb153..2da9823 100644
 --- a/host/tests/launcher_tests.cpp
 +++ b/host/tests/launcher_tests.cpp
-@@ -760,6 +760,26 @@ void test_ui_text_fits() {
+@@ -420,6 +420,7 @@ struct FakePlatform : Platform {
+     bool move_all = false;
+     std::string opened_url, opened_folder;
+     int activity_on = 0, activity_off = 0, protected_count = 0, released = 0, exported = 0;
++    int shared_diagnostics = 0, copied_logs = 0, cleared_logs = 0;
+     PlatformInfo info() override {
+         return pi;
+     }
+@@ -465,6 +466,18 @@ struct FakePlatform : Platform {
+     void export_ready(const Picked &) override {
+         ++exported;
+     }
++    bool share_diagnostics() override {
++        ++shared_diagnostics;
++        return true;
++    }
++    bool copy_logs() override {
++        ++copied_logs;
++        return true;
++    }
++    bool clear_logs() override {
++        ++cleared_logs;
++        return true;
++    }
+     void run_in_background(std::function<void()> work) override {
+         work();
+     }
+@@ -488,11 +501,37 @@ void test_ui_desktop() {
+     fp.pi.profile_dir = dir + "/profile";
+     fp.pi.folders_file = dir + "/profile/launcher-folders.txt";
+     fp.pi.cache_file = dir + "/profile/launcher-verified.txt";
++    fp.pi.can_diagnostics = true;
++    fp.pi.build_version = "test-build";
+     Launcher l(s, fp);
+     l.start("");
+     CHECK(l.status().state == State::NotFound);
+     CHECK(!has_button(l, kPlay));
+     CHECK(has_button(l, kLocate) && has_button(l, kStore) && has_button(l, kQuit));
++    CHECK(has_button(l, kDiagnostics) && has_button(l, kAbout));
++    l.activate(kDiagnostics);
++    CHECK(l.screen() == Screen::Diagnostics && has_button(l, kShareDiagnostics) &&
++          has_button(l, kCopyLogs) && has_button(l, kClearLogs));
++    l.activate(kShareDiagnostics);
++    CHECK(fp.shared_diagnostics == 1 && l.message().find("ZIP") != std::string::npos);
++    l.activate(kOk);
++    l.activate(kDiagnostics);
++    l.activate(kCopyLogs);
++    CHECK(fp.copied_logs == 1);
++    l.activate(kOk);
++    l.activate(kDiagnostics);
++    l.activate(kClearLogs);
++    CHECK(has_button(l, kClearLogs)); // first press asks for confirmation
++    l.activate(kClearLogs);
++    CHECK(fp.cleared_logs == 1);
++    l.activate(kOk);
++    l.activate(kAbout);
++    CHECK(l.screen() == Screen::About);
++    Canvas about;
++    about.resize(640, 480, false);
++    l.draw(about, 1);
++    l.activate(kBack);
++    CHECK(l.screen() == Screen::Main);
+     l.activate(kStore);
+     CHECK(fp.opened_url == s.store_url);
+ 
+@@ -760,6 +799,26 @@ void test_ui_text_fits() {
      }
  }
  
@@ -204,7 +1172,7 @@ index f5bb153..a71dc88 100644
  void test_nested_executable() {
      Spec s = spec();
      s.exe_dir = "Binaries/Win32";
-@@ -811,6 +831,7 @@ int main() {
+@@ -811,6 +870,7 @@ int main() {
          {"launcher screen, desktop", test_ui_desktop},
          {"launcher screen, mobile", test_ui_mobile},
          {"launcher text fits", test_ui_text_fits},
@@ -213,13 +1181,16 @@ index f5bb153..a71dc88 100644
      for (const Test &t : tests) {
          const int before = g_failures;
 diff --git a/platform/android/app/src/main/AndroidManifest.xml.in b/platform/android/app/src/main/AndroidManifest.xml.in
-index d34bc4e..4081cf6 100644
+index d34bc4e..c9c8248 100644
 --- a/platform/android/app/src/main/AndroidManifest.xml.in
 +++ b/platform/android/app/src/main/AndroidManifest.xml.in
-@@ -10,8 +10,10 @@
+@@ -9,9 +9,12 @@
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
      <!-- Device rumble and button taps (host/sdl/platform_ui_desktop.cpp). -->
      <uses-permission android:name="android.permission.VIBRATE" />
-     <application android:label="@string/app_name"
+-    <application android:label="@string/app_name"
++    <application android:name="dev.recompkit.RecompApplication"
++        android:label="@string/app_name"
 +        android:icon="@mipmap/ic_launcher"
 +        android:roundIcon="@mipmap/ic_launcher"
          android:requestLegacyExternalStorage="false"
@@ -228,6 +1199,17 @@ index d34bc4e..4081cf6 100644
          android:hardwareAccelerated="true">
          <activity android:name="dev.recompkit.RecompActivity"
              android:screenOrientation="fullUser"
+@@ -29,6 +32,10 @@
+                 <data android:scheme="content" android:mimeType="application/zip" />
+             </intent-filter>
+         </activity>
++        <provider android:name="dev.recompkit.DiagnosticsProvider"
++            android:authorities="${applicationId}.diagnostics"
++            android:exported="false"
++            android:grantUriPermissions="true" />
+         <service android:name="dev.recompkit.ImportService"
+             android:foregroundServiceType="dataSync"
+             android:exported="false" />
 diff --git a/platform/android/app/src/main/assets/aomee-launcher-background.bmp b/platform/android/app/src/main/assets/aomee-launcher-background.bmp
 new file mode 100644
 index 0000000000000000000000000000000000000000..30ad1a36b27d9b0b0f983fe61160fd386e0e257e
@@ -41738,11 +42720,144 @@ g3*%CoT5i`4*fp{xm3T=dLTt5djJG((pHuMvKd&FqIsgCw
 literal 0
 HcmV?d00001
 
+diff --git a/platform/android/app/src/main/java/dev/recompkit/DiagnosticsProvider.java b/platform/android/app/src/main/java/dev/recompkit/DiagnosticsProvider.java
+new file mode 100644
+index 0000000..8a3db65
+--- /dev/null
++++ b/platform/android/app/src/main/java/dev/recompkit/DiagnosticsProvider.java
+@@ -0,0 +1,65 @@
++package dev.recompkit;
++
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.database.Cursor;
++import android.database.MatrixCursor;
++import android.net.Uri;
++import android.os.ParcelFileDescriptor;
++import android.provider.OpenableColumns;
++
++import java.io.File;
++import java.io.FileNotFoundException;
++import java.util.Objects;
++
++/** Read-only, app-scoped access to the diagnostics ZIP handed to Android's share sheet. */
++public final class DiagnosticsProvider extends ContentProvider {
++    @Override public boolean onCreate() { return true; }
++
++    private File archive(Uri uri) throws FileNotFoundException {
++        if (!"diagnostics.zip".equals(uri.getLastPathSegment()) || getContext() == null)
++            throw new FileNotFoundException("Unknown diagnostics file");
++        File cache = getContext().getCacheDir();
++        File file = new File(cache, "aomee-diagnostics.zip");
++        try {
++            if (!Objects.equals(file.getCanonicalFile().getParentFile(), cache.getCanonicalFile())
++                    || !file.isFile())
++                throw new FileNotFoundException("Diagnostics archive is unavailable");
++        } catch (java.io.IOException e) {
++            throw new FileNotFoundException(e.getMessage());
++        }
++        return file;
++    }
++
++    @Override public String getType(Uri uri) { return "application/zip"; }
++
++    @Override public Cursor query(Uri uri, String[] projection, String selection,
++                                  String[] selectionArgs, String sortOrder) {
++        try {
++            File file = archive(uri);
++            String[] columns = projection == null
++                    ? new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE} : projection;
++            MatrixCursor cursor = new MatrixCursor(columns);
++            Object[] row = new Object[columns.length];
++            for (int i = 0; i < columns.length; ++i) {
++                if (OpenableColumns.DISPLAY_NAME.equals(columns[i])) row[i] = file.getName();
++                else if (OpenableColumns.SIZE.equals(columns[i])) row[i] = file.length();
++            }
++            cursor.addRow(row);
++            return cursor;
++        } catch (FileNotFoundException e) {
++            return null;
++        }
++    }
++
++    @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
++        if (!"r".equals(mode)) throw new FileNotFoundException("Read only");
++        return ParcelFileDescriptor.open(archive(uri), ParcelFileDescriptor.MODE_READ_ONLY);
++    }
++
++    @Override public Uri insert(Uri uri, ContentValues values) { throw new UnsupportedOperationException(); }
++    @Override public int delete(Uri uri, String selection, String[] selectionArgs) { throw new UnsupportedOperationException(); }
++    @Override public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
++        throw new UnsupportedOperationException();
++    }
++}
 diff --git a/platform/android/app/src/main/java/dev/recompkit/RecompActivity.java b/platform/android/app/src/main/java/dev/recompkit/RecompActivity.java
-index 4c2fa4e..325a55e 100644
+index 4c2fa4e..d633075 100644
 --- a/platform/android/app/src/main/java/dev/recompkit/RecompActivity.java
 +++ b/platform/android/app/src/main/java/dev/recompkit/RecompActivity.java
-@@ -61,6 +61,7 @@ public class RecompActivity extends SDLActivity {
+@@ -1,12 +1,15 @@
+ package dev.recompkit;
+ 
+ import android.content.ContentResolver;
++import android.content.ClipData;
++import android.content.ClipboardManager;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.pm.ActivityInfo;
+ import android.database.Cursor;
+ import android.net.Uri;
+ import android.os.Build;
++import android.os.Process;
+ import android.os.ParcelFileDescriptor;
+ import android.os.VibrationEffect;
+ import android.os.Vibrator;
+@@ -18,8 +21,14 @@ import android.view.WindowManager;
+ 
+ import java.io.File;
+ import java.io.FileOutputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
+ import java.io.InputStream;
+ import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.util.concurrent.TimeUnit;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipOutputStream;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.HashSet;
+@@ -45,11 +54,29 @@ public class RecompActivity extends SDLActivity {
+ 
+     @Override
+     protected String[] getLibraries() {
+-        return new String[] {"main"};
++        String[] libraries = new String[] {"main"};
++        StartupDiagnostics.nativeLibrariesRequested(libraries);
++        return libraries;
++    }
++
++    /**
++     * adb-driven runtime smoke entry point. `--aomee-run` bypasses the mobile
++     * launcher's normal brief auto-play screen so automation can launch a
++     * previously imported install and capture the guest's own startup logs.
++     * Example: adb shell am force-stop com.shietgrupe.aomee
++     *          adb shell am start -n com.shietgrupe.aomee/dev.recompkit.RecompActivity
++     *              --ez aomee_cli_run true
++     */
++    @Override
++    protected String[] getArguments() {
++        Intent intent = getIntent();
++        return intent != null && intent.getBooleanExtra("aomee_cli_run", false)
++                ? new String[] {"--aomee-run"} : new String[0];
+     }
+ 
+     @Override
+     protected void onCreate(android.os.Bundle savedInstanceState) {
++        StartupDiagnostics.activityStarting();
+         // The manifest allows any orientation (phones rotate live to
+         // portrait for the touch controls; tablets stay landscape). SDL sets
+         // its own per-device-class orientation hint once it has a display to
+@@ -61,6 +88,7 @@ public class RecompActivity extends SDLActivity {
          // frame in portrait.
          if (getResources().getConfiguration().smallestScreenWidthDp >= 600)
              setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE);
@@ -41750,7 +42865,7 @@ index 4c2fa4e..325a55e 100644
          unpackControlLayouts();
          File resources = getExternalFilesDir(null);
          if (resources != null) {
-@@ -75,6 +76,28 @@ public class RecompActivity extends SDLActivity {
+@@ -75,6 +103,28 @@ public class RecompActivity extends SDLActivity {
          takeViewIntent(getIntent());
      }
  
@@ -41779,6 +42894,669 @@ index 4c2fa4e..325a55e 100644
      /**
       * The game's on-screen control layouts, from the APK's assets to the app's
       * external files folder, where the native side reads them as
+@@ -352,6 +402,163 @@ public class RecompActivity extends SDLActivity {
+         }
+     }
+ 
++    public static String launcherVersionName() {
++        RecompActivity a = sActivity;
++        if (a == null) return "unknown";
++        try {
++            return a.getPackageManager().getPackageInfo(a.getPackageName(), 0).versionName;
++        } catch (Exception e) {
++            return "unknown";
++        }
++    }
++
++    public static boolean launcherShareDiagnostics() {
++        RecompActivity a = sActivity;
++        if (a == null) return false;
++        a.runOnUiThread(() -> {
++            try {
++                File zip = a.createDiagnosticsArchive();
++                Uri uri = Uri.parse("content://" + a.getPackageName() + ".diagnostics/diagnostics.zip");
++                Intent send = new Intent(Intent.ACTION_SEND);
++                send.setType("application/zip");
++                send.putExtra(Intent.EXTRA_STREAM, uri);
++                send.putExtra(Intent.EXTRA_SUBJECT, "AoMEE Android diagnostics");
++                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++                a.startActivity(Intent.createChooser(send, "Share AoMEE diagnostics"));
++                android.util.Log.i("recomp", "diagnostics archive ready: " + zip.length() + " bytes");
++            } catch (Exception e) {
++                android.util.Log.e("recomp", "Cannot prepare diagnostics archive", e);
++                android.widget.Toast.makeText(a, "Could not prepare diagnostics", android.widget.Toast.LENGTH_LONG).show();
++            }
++        });
++        return true;
++    }
++
++    public static boolean launcherCopyLogs() {
++        RecompActivity a = sActivity;
++        if (a == null) return false;
++        a.runOnUiThread(() -> {
++            try {
++                String logs = a.captureAppLogs();
++                a.saveLogSnapshot(logs);
++                ClipboardManager clipboard = (ClipboardManager) a.getSystemService(Context.CLIPBOARD_SERVICE);
++                clipboard.setPrimaryClip(ClipData.newPlainText("AoMEE logs", logs));
++                android.widget.Toast.makeText(a, "App logs copied", android.widget.Toast.LENGTH_SHORT).show();
++            } catch (Exception e) {
++                android.util.Log.e("recomp", "Cannot copy app logs", e);
++                android.widget.Toast.makeText(a, "Could not copy app logs", android.widget.Toast.LENGTH_LONG).show();
++            }
++        });
++        return true;
++    }
++
++    public static boolean launcherClearLogs() {
++        RecompActivity a = sActivity;
++        if (a == null) return false;
++        new Thread(() -> {
++            StartupDiagnostics.clearAll();
++            new File(a.getCacheDir(), "aomee-diagnostics.zip").delete();
++            a.runOnUiThread(() -> android.widget.Toast.makeText(
++                    a, "Saved app logs cleared", android.widget.Toast.LENGTH_SHORT).show());
++        }, "aomee-clear-diagnostics").start();
++        return true;
++    }
++
++    private File createDiagnosticsArchive() throws Exception {
++        String logs = captureAppLogs();
++        saveLogSnapshot(logs);
++        String identity = "Age of Mythology: Extended Edition Android diagnostics\n"
++                + "Package: " + getPackageName() + "\n"
++                + "Version: " + launcherVersionName() + " (" + getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode() + ")\n"
++                + "Android: " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")\n"
++                + "Device: " + Build.MANUFACTURER + " " + Build.MODEL + "\n"
++                + "ABI: " + Build.SUPPORTED_ABIS[0] + "\n"
++                + "Display: " + getResources().getDisplayMetrics().widthPixels + "x"
++                + getResources().getDisplayMetrics().heightPixels + "\n"
++                + "Logs are limited to this app UID. Game files and credentials are excluded.\n";
++        File target = new File(getCacheDir(), "aomee-diagnostics.zip");
++        try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(target))) {
++            putZipText(zip, "device-and-build.txt", identity);
++            putZipText(zip, "app-logcat.txt", logs);
++            putZipText(zip, "runtime-findings.txt", filterRuntimeFindings(logs));
++            StartupDiagnostics.addSessionFilesToZip(zip);
++            putRecentCrashTraces(zip);
++        }
++        return target;
++    }
++
++    private String captureAppLogs() throws IOException, InterruptedException {
++        java.lang.Process process = new ProcessBuilder("/system/bin/logcat", "-d", "-v", "threadtime",
++                "--uid=" + Process.myUid(), "-t", "3000").redirectErrorStream(true).start();
++        ByteArrayOutputStream output = new ByteArrayOutputStream();
++        Thread reader = new Thread(() -> {
++            byte[] buffer = new byte[8192];
++            int remaining = 2 * 1024 * 1024;
++            try (InputStream in = process.getInputStream()) {
++                for (int n; (n = in.read(buffer)) >= 0; ) {
++                    if (remaining > 0) {
++                        int take = Math.min(remaining, n);
++                        output.write(buffer, 0, take);
++                        remaining -= take;
++                    }
++                }
++            } catch (IOException ignored) { }
++        }, "aomee-logcat-reader");
++        reader.setDaemon(true);
++        reader.start();
++        if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroyForcibly();
++        reader.join(1000);
++        return new String(output.toByteArray(), StandardCharsets.UTF_8);
++    }
++
++    private void saveLogSnapshot(String text) throws IOException {
++        StartupDiagnostics.saveLogcatSnapshot(text);
++    }
++
++    private static void putZipText(ZipOutputStream zip, String name, String text) throws IOException {
++        zip.putNextEntry(new ZipEntry(name));
++        zip.write(text.getBytes(StandardCharsets.UTF_8));
++        zip.closeEntry();
++    }
++
++    private static String filterRuntimeFindings(String logs) {
++        StringBuilder result = new StringBuilder();
++        for (String line : logs.split("\\R")) {
++            String lower = line.toLowerCase(java.util.Locale.ROOT);
++            if (lower.contains("d3d11") || lower.contains("dxgi") || lower.contains("missing import")
++                    || lower.contains("unresolved import") || lower.contains("crash")
++                    || lower.contains("exception") || lower.contains("fatal")
++                    || lower.contains("launcher") || lower.contains("guest"))
++                result.append(line).append('\n');
++        }
++        return result.toString();
++    }
++
++    private void putRecentCrashTraces(ZipOutputStream zip) throws IOException {
++        if (Build.VERSION.SDK_INT < 30) return;
++        android.app.ActivityManager manager = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
++        for (android.app.ApplicationExitInfo exit : manager.getHistoricalProcessExitReasons(getPackageName(), 0, 5)) {
++            String name = "crashes/exit-" + exit.getTimestamp() + ".txt";
++            String summary = "Reason: " + exit.getReason() + "\nStatus: " + exit.getStatus()
++                    + "\nDescription: " + exit.getDescription() + "\n";
++            zip.putNextEntry(new ZipEntry(name));
++            zip.write(summary.getBytes(StandardCharsets.UTF_8));
++            try (InputStream trace = exit.getTraceInputStream()) {
++                if (trace != null) {
++                    byte[] buffer = new byte[8192];
++                    int remaining = 1024 * 1024;
++                    for (int n; remaining > 0 && (n = trace.read(buffer, 0, Math.min(buffer.length, remaining))) >= 0; ) {
++                        zip.write(buffer, 0, n);
++                        remaining -= n;
++                    }
++                }
++            } catch (Exception ignored) {
++                zip.write("\nTrace unavailable.\n".getBytes(StandardCharsets.UTF_8));
++            }
++            zip.closeEntry();
++        }
++    }
++
+     // -- Haptics: a light tick for on-screen control presses, and the device's
+     // own motor standing in for game rumble when no controller is connected
+     // (host/sdl/platform_ui_desktop.cpp calls these over JNI). ---------------
+diff --git a/platform/android/app/src/main/java/dev/recompkit/RecompApplication.java b/platform/android/app/src/main/java/dev/recompkit/RecompApplication.java
+new file mode 100644
+index 0000000..9436f6f
+--- /dev/null
++++ b/platform/android/app/src/main/java/dev/recompkit/RecompApplication.java
+@@ -0,0 +1,19 @@
++package dev.recompkit;
++
++import android.app.Application;
++import android.content.Context;
++
++/** Installs persistent diagnostics before SDLActivity can load the native library. */
++public final class RecompApplication extends Application {
++    @Override
++    protected void attachBaseContext(Context base) {
++        super.attachBaseContext(base);
++        StartupDiagnostics.install(this);
++    }
++
++    @Override
++    public void onCreate() {
++        super.onCreate();
++        StartupDiagnostics.start(this);
++    }
++}
+diff --git a/platform/android/app/src/main/java/dev/recompkit/StartupDiagnostics.java b/platform/android/app/src/main/java/dev/recompkit/StartupDiagnostics.java
+new file mode 100644
+index 0000000..c449683
+--- /dev/null
++++ b/platform/android/app/src/main/java/dev/recompkit/StartupDiagnostics.java
+@@ -0,0 +1,468 @@
++package dev.recompkit;
++
++import android.app.ActivityManager;
++import android.app.Application;
++import android.app.ApplicationExitInfo;
++import android.content.ContentValues;
++import android.content.Context;
++import android.net.Uri;
++import android.os.Build;
++import android.os.Environment;
++import android.os.Process;
++import android.provider.MediaStore;
++
++import java.io.BufferedReader;
++import java.io.BufferedWriter;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.text.SimpleDateFormat;
++import java.util.Date;
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++import java.util.TimeZone;
++import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledExecutorService;
++import java.util.concurrent.TimeUnit;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipOutputStream;
++
++/**
++ * Session logger shared by Android ports. It writes app-private copies first,
++ * mirrors them to Documents/AoMEE/Diagnostics through MediaStore, tails this
++ * app's logcat before Activity/native startup, and flushes crash-level records.
++ */
++final class StartupDiagnostics {
++    private static final String TAG = "AoMEE-Diagnostics";
++    private static final long MAX_LOGCAT_BYTES = 8L * 1024 * 1024;
++    private static final Object LOCK = new Object();
++    private static Application app;
++    private static File root;
++    private static File sessionDir;
++    private static File eventsFile;
++    private static File logcatFile;
++    private static FileOutputStream eventsInternal;
++    private static OutputStream eventsPublic;
++    private static FileOutputStream logcatInternal;
++    private static OutputStream logcatPublic;
++    private static String sessionId;
++    private static long logcatBytes;
++    private static java.lang.Process logcatProcess;
++    private static Thread logcatThread;
++    private static ScheduledExecutorService flusher;
++    private static Thread.UncaughtExceptionHandler previousHandler;
++    private static boolean started;
++
++    private StartupDiagnostics() {}
++
++    /** Called from Application.attachBaseContext, before any Activity class loads. */
++    static void install(Application application) {
++        app = application;
++        previousHandler = Thread.getDefaultUncaughtExceptionHandler();
++        Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
++            recordThrowable("uncaught Java exception on " + thread.getName(), error);
++            if (previousHandler != null)
++                previousHandler.uncaughtException(thread, error);
++            else {
++                Process.killProcess(Process.myPid());
++                System.exit(10);
++            }
++        });
++        beginSession();
++        record("INFO", "Application.attachBaseContext; diagnostics installed before Activity/native loading");
++    }
++
++    /** Called from Application.onCreate, before RecompActivity and SDL library loading. */
++    static void start(Application application) {
++        if (app == null)
++            install(application);
++        synchronized (LOCK) {
++            if (started)
++                return;
++            started = true;
++        }
++        record("INFO", "Application.onCreate; " + deviceAndBuildIdentity(application));
++        collectPreviousCrashes(application);
++        flusher = Executors.newSingleThreadScheduledExecutor(r -> {
++            Thread thread = new Thread(r, "aomee-diagnostics-flush");
++            thread.setDaemon(true);
++            return thread;
++        });
++        flusher.scheduleAtFixedRate(StartupDiagnostics::flush, 1, 1, TimeUnit.SECONDS);
++        startLogcatCapture();
++    }
++
++    static void activityStarting() {
++        record("INFO", "RecompActivity.onCreate entered");
++    }
++
++    static void nativeLibrariesRequested(String[] libraries) {
++        record("INFO", "SDL native libraries requested: " + String.join(",", libraries));
++    }
++
++    static void record(String level, String message) {
++        String line = timestamp() + " " + level + " " + message + "\n";
++        synchronized (LOCK) {
++            write(eventsInternal, line, isCritical(line));
++            write(eventsPublic, line, isCritical(line));
++        }
++        android.util.Log.println(isCritical(line) ? android.util.Log.ERROR : android.util.Log.INFO,
++                TAG, message);
++    }
++
++    private static void recordThrowable(String message, Throwable error) {
++        StringBuilder text = new StringBuilder(message).append('\n');
++        for (StackTraceElement frame : error.getStackTrace())
++            text.append("  at ").append(frame).append('\n');
++        for (Throwable cause = error.getCause(); cause != null; cause = cause.getCause()) {
++            text.append("Caused by: ").append(cause).append('\n');
++            for (StackTraceElement frame : cause.getStackTrace())
++                text.append("  at ").append(frame).append('\n');
++        }
++        record("FATAL", text.toString());
++        flush(true);
++    }
++
++    private static void beginSession() {
++        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.ROOT).format(new Date());
++        sessionId = stamp + "-pid" + Process.myPid();
++        root = new File(app.getFilesDir(), "diagnostics");
++        sessionDir = new File(new File(root, "sessions"), sessionId);
++        if (!sessionDir.isDirectory() && !sessionDir.mkdirs())
++            android.util.Log.e(TAG, "Cannot create private diagnostics directory " + sessionDir);
++        eventsFile = new File(sessionDir, "events.log");
++        logcatFile = new File(sessionDir, "logcat.txt");
++        try { eventsInternal = new FileOutputStream(eventsFile, true); }
++        catch (IOException e) { android.util.Log.e(TAG, "Cannot open internal event log", e); }
++        try { logcatInternal = new FileOutputStream(logcatFile, true); }
++        catch (IOException e) { android.util.Log.e(TAG, "Cannot open internal logcat log", e); }
++        eventsPublic = openDocumentsLog(sessionId + "-events.log");
++        logcatPublic = openDocumentsLog(sessionId + "-logcat.txt");
++        record("INFO", "Session started: " + sessionId + "; internal fallback=" + sessionDir.getAbsolutePath());
++    }
++
++    /** Android 10+ scoped-storage export; app-private storage remains authoritative. */
++    private static OutputStream openDocumentsLog(String name) {
++        if (app == null)
++            return null;
++        if (Build.VERSION.SDK_INT >= 29) {
++            Uri uri = null;
++            try {
++                ContentValues values = new ContentValues();
++                values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
++                values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
++                values.put(MediaStore.MediaColumns.RELATIVE_PATH,
++                        Environment.DIRECTORY_DOCUMENTS + "/AoMEE/Diagnostics/");
++                values.put(MediaStore.MediaColumns.IS_PENDING, 0);
++                uri = app.getContentResolver().insert(MediaStore.Files.getContentUri("external"), values);
++                if (uri != null) {
++                    OutputStream output = app.getContentResolver().openOutputStream(uri, "wa");
++                    if (output != null) {
++                        rememberDocument(uri);
++                        return output;
++                    }
++                }
++            } catch (Exception e) {
++                android.util.Log.w(TAG, "Documents export unavailable; retaining internal diagnostics", e);
++            }
++            if (uri != null)
++                app.getContentResolver().delete(uri, null, null);
++        }
++        // Min-SDK 29 normally uses MediaStore. This app-specific directory is a
++        // safe fallback for unusual providers or devices denying that insert.
++        File external = app.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS);
++        if (external != null) {
++            File directory = new File(external, "AoMEE/Diagnostics");
++            if ((directory.isDirectory() || directory.mkdirs())) {
++                try {
++                    return new FileOutputStream(new File(directory, name), true);
++                } catch (IOException ignored) { }
++            }
++        }
++        return null;
++    }
++
++    private static void rememberDocument(Uri uri) {
++        Set<String> current = app.getSharedPreferences("diagnostics", Context.MODE_PRIVATE)
++                .getStringSet("documents", java.util.Collections.emptySet());
++        java.util.HashSet<String> copy = new java.util.HashSet<>(current);
++        copy.add(uri.toString());
++        app.getSharedPreferences("diagnostics", Context.MODE_PRIVATE).edit()
++                .putStringSet("documents", copy).apply();
++    }
++
++    private static void startLogcatCapture() {
++        try {
++            java.lang.Process process = new ProcessBuilder("/system/bin/logcat", "-v", "threadtime",
++                    "--uid=" + Process.myUid()).redirectErrorStream(true).start();
++            logcatProcess = process;
++            logcatThread = new Thread(() -> pumpLogcat(process), "aomee-logcat-capture");
++            logcatThread.setDaemon(true);
++            logcatThread.start();
++            record("INFO", "Started app-UID logcat capture");
++        } catch (Exception e) {
++            record("WARN", "Continuous logcat capture unavailable: " + e);
++        }
++    }
++
++    private static void pumpLogcat(java.lang.Process process) {
++        try (BufferedReader reader = new BufferedReader(new java.io.InputStreamReader(
++                process.getInputStream(), StandardCharsets.UTF_8))) {
++            for (String line; (line = reader.readLine()) != null; ) {
++                byte[] bytes = (line + "\n").getBytes(StandardCharsets.UTF_8);
++                boolean critical = isCritical(line);
++                synchronized (LOCK) {
++                    if (logcatBytes >= MAX_LOGCAT_BYTES)
++                        continue;
++                    int length = (int) Math.min(bytes.length, MAX_LOGCAT_BYTES - logcatBytes);
++                    if (eventsInternal != null && logcatInternal != null) {
++                        logcatInternal.write(bytes, 0, length);
++                        logcatBytes += length;
++                    }
++                    write(logcatPublic, new String(bytes, 0, length, StandardCharsets.UTF_8), critical);
++                }
++            }
++        } catch (IOException e) {
++            record("WARN", "Logcat capture stopped: " + e);
++        }
++    }
++
++    static void saveLogcatSnapshot(String text) {
++        if (text == null || text.isEmpty())
++            return;
++        synchronized (LOCK) {
++            File snapshot = new File(sessionDir, "logcat-snapshot.txt");
++            try (FileOutputStream out = new FileOutputStream(snapshot)) {
++                out.write(text.getBytes(StandardCharsets.UTF_8));
++                out.getFD().sync();
++            } catch (IOException e) {
++                record("ERROR", "Cannot save logcat snapshot: " + e);
++            }
++            record("INFO", "Saved explicit logcat snapshot for session " + sessionId);
++        }
++    }
++
++    static void addSessionFilesToZip(ZipOutputStream zip) throws IOException {
++        flush();
++        File sessions = new File(root, "sessions");
++        addDirectory(zip, sessions, "sessions", 0);
++        addDirectory(zip, new File(root, "crashes"), "crashes", 0);
++    }
++
++    private static void addDirectory(ZipOutputStream zip, File directory, String prefix, int depth)
++            throws IOException {
++        if (depth > 8)
++            return;
++        File[] children = directory.listFiles();
++        if (children == null)
++            return;
++        for (File child : children) {
++            if (child.isDirectory()) {
++                addDirectory(zip, child, prefix + "/" + child.getName(), depth + 1);
++            } else if (child.isFile()) {
++                zip.putNextEntry(new ZipEntry(prefix + "/" + child.getName()));
++                try (InputStream in = new FileInputStream(child)) {
++                    byte[] buffer = new byte[8192];
++                    for (int n; (n = in.read(buffer)) >= 0; )
++                        zip.write(buffer, 0, n);
++                }
++                zip.closeEntry();
++            }
++        }
++    }
++
++    static void clearAll() {
++        java.lang.Process oldProcess = logcatProcess;
++        Thread oldThread = logcatThread;
++        if (oldProcess != null)
++            oldProcess.destroy();
++        if (oldThread != null) {
++            try { oldThread.join(1000); }
++            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
++        }
++        synchronized (LOCK) {
++            close(eventsInternal);
++            close(logcatInternal);
++            close(eventsPublic);
++            close(logcatPublic);
++            eventsInternal = null;
++            logcatInternal = null;
++            eventsPublic = null;
++            logcatPublic = null;
++            deleteTree(root);
++            Set<String> documents = app.getSharedPreferences("diagnostics", Context.MODE_PRIVATE)
++                    .getStringSet("documents", java.util.Collections.emptySet());
++            for (String value : documents) {
++                try { app.getContentResolver().delete(Uri.parse(value), null, null); }
++                catch (Exception ignored) { }
++            }
++            File external = app.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS);
++            if (external != null)
++                deleteTree(new File(external, "AoMEE/Diagnostics"));
++            app.getSharedPreferences("diagnostics", Context.MODE_PRIVATE).edit().clear().apply();
++            logcatBytes = 0;
++            beginSession();
++            record("INFO", "Logs cleared by user; new session started");
++        }
++        startLogcatCapture();
++    }
++
++    private static void deleteTree(File file) {
++        if (file == null)
++            return;
++        File[] children = file.listFiles();
++        if (children != null)
++            for (File child : children)
++                deleteTree(child);
++        if (file.exists())
++            file.delete();
++    }
++
++    private static void collectPreviousCrashes(Application application) {
++        if (Build.VERSION.SDK_INT < 30)
++            return;
++        try {
++            ActivityManager manager = (ActivityManager) application.getSystemService(Context.ACTIVITY_SERVICE);
++            List<ApplicationExitInfo> exits = manager.getHistoricalProcessExitReasons(application.getPackageName(), 0, 20);
++            File directory = new File(root, "crashes");
++            if (!directory.isDirectory())
++                directory.mkdirs();
++            for (ApplicationExitInfo exit : exits) {
++                int reason = exit.getReason();
++                if (reason != ApplicationExitInfo.REASON_CRASH
++                        && reason != ApplicationExitInfo.REASON_CRASH_NATIVE
++                        && reason != ApplicationExitInfo.REASON_ANR)
++                    continue;
++                File target = new File(directory, "exit-" + exit.getTimestamp() + ".txt");
++                if (target.exists())
++                    continue;
++                try (FileOutputStream out = new FileOutputStream(target)) {
++                    String summary = "Timestamp: " + exit.getTimestamp() + "\nReason: " + reason
++                            + "\nStatus: " + exit.getStatus() + "\nDescription: " + exit.getDescription() + "\n";
++                    out.write(summary.getBytes(StandardCharsets.UTF_8));
++                    try (InputStream trace = exit.getTraceInputStream()) {
++                        if (trace != null) {
++                            byte[] buffer = new byte[8192];
++                            int remaining = 1024 * 1024;
++                            for (int n; remaining > 0 && (n = trace.read(buffer, 0,
++                                    Math.min(buffer.length, remaining))) >= 0; ) {
++                                out.write(buffer, 0, n);
++                                remaining -= n;
++                            }
++                        }
++                    } catch (Exception e) {
++                        out.write(("\nTrace unavailable: " + e + "\n").getBytes(StandardCharsets.UTF_8));
++                    }
++                    out.getFD().sync();
++                } catch (IOException e) {
++                    record("WARN", "Could not preserve prior crash trace: " + e);
++                    continue;
++                }
++                try (InputStream in = new FileInputStream(target);
++                     OutputStream out = openDocumentsLog(target.getName())) {
++                    if (out != null) {
++                        byte[] buffer = new byte[8192];
++                        for (int n; (n = in.read(buffer)) >= 0; )
++                            out.write(buffer, 0, n);
++                        out.flush();
++                        out.close();
++                    }
++                } catch (Exception e) {
++                    record("WARN", "Could not export preserved crash trace: " + e);
++                }
++            }
++        } catch (Exception e) {
++            record("WARN", "Could not inspect prior process exits: " + e);
++        }
++    }
++
++    private static String deviceAndBuildIdentity(Context context) {
++        String version = "unknown";
++        long code = 0;
++        try {
++            android.content.pm.PackageInfo info = context.getPackageManager()
++                    .getPackageInfo(context.getPackageName(), 0);
++            version = info.versionName;
++            if (Build.VERSION.SDK_INT >= 28)
++                code = info.getLongVersionCode();
++            else
++                code = info.versionCode;
++        } catch (Exception ignored) { }
++        StringBuilder abis = new StringBuilder();
++        for (String abi : Build.SUPPORTED_ABIS) {
++            if (abis.length() > 0) abis.append(',');
++            abis.append(abi);
++        }
++        android.util.DisplayMetrics display = context.getResources().getDisplayMetrics();
++        return "package=" + context.getPackageName() + " version=" + version + " code=" + code
++                + " android=" + Build.VERSION.RELEASE + " api=" + Build.VERSION.SDK_INT
++                + " device=" + Build.MANUFACTURER + "/" + Build.MODEL + " abi=" + abis
++                + " display=" + display.widthPixels + "x" + display.heightPixels
++                + " density=" + display.densityDpi;
++    }
++
++    private static boolean isCritical(String text) {
++        String lower = text.toLowerCase(Locale.ROOT);
++        return lower.contains("fatal") || lower.contains("exception") || lower.contains("jni detected error")
++                || lower.contains("unsatisfiedlinkerror") || lower.contains("missing import")
++                || lower.contains("unresolved import") || lower.contains("fatal signal")
++                || lower.contains("abort message") || lower.contains("d3d11 error")
++                || lower.contains("dxgi error") || lower.contains("vk_error");
++    }
++
++    private static String timestamp() {
++        SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT);
++        format.setTimeZone(TimeZone.getTimeZone("UTC"));
++        return format.format(new Date());
++    }
++
++    private static void write(OutputStream output, String text, boolean sync) {
++        if (output == null)
++            return;
++        try {
++            output.write(text.getBytes(StandardCharsets.UTF_8));
++            if (sync) {
++                output.flush();
++                if (output instanceof FileOutputStream)
++                    ((FileOutputStream) output).getFD().sync();
++            }
++        } catch (IOException e) {
++            android.util.Log.e(TAG, "Could not persist diagnostic record", e);
++        }
++    }
++
++    private static void flush() { flush(false); }
++
++    private static void flush(boolean sync) {
++        synchronized (LOCK) {
++            flushOne(eventsInternal, sync);
++            flushOne(logcatInternal, sync);
++            flushOne(eventsPublic, sync);
++            flushOne(logcatPublic, sync);
++        }
++    }
++
++    private static void flushOne(OutputStream stream, boolean sync) {
++        if (stream == null)
++            return;
++        try {
++            stream.flush();
++            if (sync && stream instanceof FileOutputStream)
++                ((FileOutputStream) stream).getFD().sync();
++        } catch (IOException e) {
++            android.util.Log.e(TAG, "Could not flush diagnostic stream", e);
++        }
++    }
++
++    private static void close(OutputStream stream) {
++        if (stream == null)
++            return;
++        try { stream.close(); }
++        catch (IOException ignored) { }
++    }
++}
 diff --git a/platform/android/app/src/main/res/drawable/launcher_icon_foreground.xml b/platform/android/app/src/main/res/drawable/launcher_icon_foreground.xml
 new file mode 100644
 index 0000000..8fee49d
@@ -41846,3 +43624,85 @@ index 0000000..3ac5c04
 +        <item name="android:colorAccent">#D9AE62</item>
 +    </style>
 +</resources>
+diff --git a/tests/test_game_config.py b/tests/test_game_config.py
+index 7ecc559..211162f 100644
+--- a/tests/test_game_config.py
++++ b/tests/test_game_config.py
+@@ -372,6 +372,14 @@ class LoadTests(unittest.TestCase):
+             self.assertFalse(cfg["controls"]["native"]["attached_only"])
+             self.assertEqual(cfg["controls"]["mapped"], game_config.MAPPED_DEFAULTS)
+ 
++            (game / "layouts").mkdir()
++            (game / "layouts/aom-rts.json").write_text("{}")
++            (game / "game.toml").write_text(base + '\n[controls]\ndefault_layout = "aom-rts"\n')
++            self.assertEqual(game_config.load(game)["controls"]["default_layout"], "aom-rts")
++            (game / "layouts/aom-rts.json").unlink()
++            with self.assertRaises(ValueError):
++                game_config.load(game)
++
+             (game / "game.toml").write_text(
+                 base + '\n[controls]\npad = "native"\n[controls.native]\nattached_only = true\n')
+             cfg = game_config.load(game)
+diff --git a/tools/build.py b/tools/build.py
+index 1a18c16..a42888c 100644
+--- a/tools/build.py
++++ b/tools/build.py
+@@ -99,6 +99,10 @@ def configure(preset, extra=(), build_dir=None):
+     command = [cmake_tool("cmake"), "--preset", preset, "-DPython3_EXECUTABLE=" + sys.executable]
+     if build_dir is not None:
+         command += ["-B", str(build_dir)]
++    launcher = os.environ.get("RECOMP_COMPILER_LAUNCHER", "").strip()
++    if launcher:
++        command += ["-DCMAKE_C_COMPILER_LAUNCHER=" + launcher,
++                    "-DCMAKE_CXX_COMPILER_LAUNCHER=" + launcher]
+     subprocess.run(command + list(extra), cwd=ROOT, check=True)
+ 
+ 
+diff --git a/tools/game_config.py b/tools/game_config.py
+index f824be6..4ab51f4 100644
+--- a/tools/game_config.py
++++ b/tools/game_config.py
+@@ -27,6 +27,7 @@ SETTINGS_ROW_ALIASES = {"keypad": "controls"}
+ 
+ # [controls] default_layout and the on-screen layout picker's choices.
+ CONTROLS_LAYOUTS = ("pad", "keys", "pad+keys", "hidden")
++LAYOUT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+ # [controls.mapped] left_stick/right_stick/dpad modes.
+ STICK_MODES = ("cursor", "arrows", "horizontal_arrows", "wasd", "scroll", "wheel", "none")
+ # [controls.native] buttons: the pad button names a physical button maps to.
+@@ -166,7 +167,10 @@ def load_controls(controls, touch, source):
+     controls = dict(controls)
+     if "default_layout" not in controls:
+         controls["default_layout"] = {"auto": "keys", "hidden": "hidden"}[touch["keypad"]]
+-    if controls["default_layout"] not in CONTROLS_LAYOUTS:
++    default_layout = controls["default_layout"]
++    custom_layout = (isinstance(default_layout, str) and LAYOUT_NAME_RE.fullmatch(default_layout)
++                     and (Path(source).parent / "layouts" / (default_layout + ".json")).is_file())
++    if default_layout not in CONTROLS_LAYOUTS and not custom_layout:
+         raise ValueError("%s: [controls] default_layout must be one of %s, not %r"
+                          % (source, ", ".join(CONTROLS_LAYOUTS), controls["default_layout"]))
+     pad = controls.setdefault("pad", "mapped")
+diff --git a/tools/tests/test_build.py b/tools/tests/test_build.py
+index c292690..37d7c14 100644
+--- a/tools/tests/test_build.py
++++ b/tools/tests/test_build.py
+@@ -264,6 +264,19 @@ def test_no_table_gap_flag_by_default(tmp_path, monkeypatch):
+     assert "--allow-table-gaps" not in calls[0]
+ 
+ 
++def test_configure_uses_requested_compiler_launcher(tmp_path, monkeypatch):
++    calls = []
++    monkeypatch.setenv("RECOMP_COMPILER_LAUNCHER", "sccache")
++    monkeypatch.setattr(build, "cmake_tool", lambda name: name)
++    monkeypatch.setattr(build.subprocess, "run", lambda command, **kwargs: calls.append(command))
++
++    build.configure("linux-stub", ["-DRECOMP_VIDEO=OFF"], build_dir=tmp_path / "build")
++
++    assert "-DCMAKE_C_COMPILER_LAUNCHER=sccache" in calls[0]
++    assert "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache" in calls[0]
++    assert calls[0][-1] == "-DRECOMP_VIDEO=OFF"
++
++
+ def test_incremental_build_refreshes_runtime_header_without_translation(tmp_path, monkeypatch):
+     args, parser = build.parse_args(["--target", "gen"], system="Darwin")
+     args.build_root = tmp_path / "build"
