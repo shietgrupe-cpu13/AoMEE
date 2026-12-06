@@ -410,7 +410,7 @@ index 4c7987f..c8606c6 100644
              do {
                  switch (e.type) {
 diff --git a/host/launcher/launcher_ui.cpp b/host/launcher/launcher_ui.cpp
-index 5e3b14c..4232c57 100644
+index 5e3b14c..72e781b 100644
 --- a/host/launcher/launcher_ui.cpp
 +++ b/host/launcher/launcher_ui.cpp
 @@ -106,6 +106,37 @@ void Launcher::evaluate(const std::string &root) {
@@ -551,7 +551,7 @@ index 5e3b14c..4232c57 100644
          } else {
              Picked p;
              p.path = root;
-@@ -701,18 +737,18 @@ void Launcher::pointer(int x, int y, bool pressed) {
+@@ -701,18 +737,19 @@ void Launcher::pointer(int x, int y, bool pressed) {
  void Launcher::layout(int w, int h, int s, int top) {
      // One centred column under the text; two when one does not fit.
      const int n = int(buttons_.size());
@@ -559,8 +559,10 @@ index 5e3b14c..4232c57 100644
 +    const int bh = 34 * s, gap = 10 * s, bottom = h - 18 * s;
      int columns = 1;
 -    int bw = std::min(w - 32 * s, 360 * s);
+-    if (top + n * (bh + gap) > bottom && w >= 2 * 200 * s + 48 * s) {
 +    int bw = std::min(w - 32 * s, 480 * s);
-     if (top + n * (bh + gap) > bottom && w >= 2 * 200 * s + 48 * s) {
++    const bool wide = w > 2 * h;
++    if ((wide || top + n * (bh + gap) > bottom) && w >= 2 * 200 * s + 48 * s) {
          columns = 2;
 -        bw = std::min((w - 48 * s) / 2, 360 * s);
 +        bw = std::min((w - 48 * s) / 2, 480 * s);
@@ -575,7 +577,7 @@ index 5e3b14c..4232c57 100644
      const int x0 = (w - (columns * bw + (columns - 1) * 16 * s)) / 2;
      for (int i = 0; i < n; ++i)
          buttons_[size_t(i)].rect = {x0 + (i % columns) * (bw + 16 * s),
-@@ -792,30 +828,42 @@ void Launcher::draw(Canvas &c, int s) {
+@@ -792,30 +829,42 @@ void Launcher::draw(Canvas &c, int s) {
          break;
      }
      std::vector<std::pair<std::string, Color>> lines;
