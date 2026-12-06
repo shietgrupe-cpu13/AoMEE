@@ -63,10 +63,10 @@ index c4c44b0..fef8c2b 100644
          {"msvcr80.dll", "_XcptFilter", ARGC_CDECL, zero},
          {"msvcr80.dll", "?uncaught_exception@std@@YA_NXZ", ARGC_CDECL, uncaught},
 diff --git a/runtime/tests/crt_tests.cpp b/runtime/tests/crt_tests.cpp
-index 18c02d8..d496f18 100644
+index 18c02d8..7e6a2f1 100644
 --- a/runtime/tests/crt_tests.cpp
 +++ b/runtime/tests/crt_tests.cpp
-@@ -370,6 +370,20 @@ static void startup_tests() {
+@@ -370,10 +370,24 @@ static void startup_tests() {
      call("_initterm", {table_init, table_init + 12});
      CHECK(callback_count == 2);
      CHECK(call("_initterm_e", {table_init, table_init + 12}) == 7 && callback_count == 3);
@@ -87,3 +87,17 @@ index 18c02d8..d496f18 100644
      call("atexit", {cb});
      call("atexit", {cb});
      call("_cexit");
+-    CHECK(callback_count == 5);
++    CHECK(callback_count == 8);
+     const uint32_t epoch = heap_alloc(8, true), tm = call("_gmtime64", {epoch});
+     CHECK(tm && rd32(tm + 20) == 70 && rd32(tm + 16) == 0 && rd32(tm + 24) == 4);
+     const uint32_t ascii = call("asctime", {tm});
+@@ -384,7 +398,7 @@ static void startup_tests() {
+     heap_free(epoch);
+     heap_free(datefmt);
+     call("_cexit");
+-    CHECK(callback_count == 5);
++    CHECK(callback_count == 8);
+     for (uint32_t p : {args, assignment, key, out, clear, locale, c, table_init})
+         heap_free(p);
+ }
