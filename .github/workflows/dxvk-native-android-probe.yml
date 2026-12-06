@@ -118,7 +118,7 @@ jobs:
             -Dnative_sdl3=enabled -Dnative_sdl2=disabled -Dnative_glfw=disabled \
             -Dnative_xcb=disabled -Dnative_wayland=disabled
       - name: Build DXVK Native D3D11 and DXGI
-        run: ninja -C "$RUNNER_TEMP/dxvk-build" --parallel 4
+        run: ninja -C "$RUNNER_TEMP/dxvk-build" -j 4
       - name: Verify ARM64 D3D11 exports and cache hit data
         run: |
           set -euo pipefail
