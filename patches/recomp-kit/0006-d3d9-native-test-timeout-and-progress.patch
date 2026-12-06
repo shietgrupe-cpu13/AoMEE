@@ -1,0 +1,61 @@
+diff --git a/dx/CMakeLists.txt b/dx/CMakeLists.txt
+index ca049ed..44fe997 100644
+--- a/dx/CMakeLists.txt
++++ b/dx/CMakeLists.txt
+@@ -42,7 +42,7 @@ target_compile_options(d3d9_device_tests PRIVATE ${POP_WARN_WERROR})
+ pop_optimize(d3d9_device_tests 1)
+ pop_test_binary(d3d9_device_tests)
+ add_test(NAME d3d9_device_tests COMMAND d3d9_device_tests WORKING_DIRECTORY ${POP_ROOT})
+-set_tests_properties(d3d9_device_tests PROPERTIES LABELS nogame)
++set_tests_properties(d3d9_device_tests PROPERTIES LABELS nogame TIMEOUT 300)
+ add_executable(guest_layout_tests tests/guest_layout_tests.cpp
+   ${POP_ROOT}/runtime/tests/stub_recomp_call.cpp)
+ target_link_libraries(guest_layout_tests PRIVATE recomp_platform recomp_dx recomp_runtime)
+diff --git a/dx/tests/d3d9_device_tests.cpp b/dx/tests/d3d9_device_tests.cpp
+index 299dcda..0d1cff7 100644
+--- a/dx/tests/d3d9_device_tests.cpp
++++ b/dx/tests/d3d9_device_tests.cpp
+@@ -244,6 +244,8 @@ static uint32_t buffer(uint32_t dev, const void *data, uint32_t bytes, bool inde
+     return view;
+ }
+ static void instancing(uint32_t stream, uint32_t divisor) {
++    std::fprintf(stderr, "d3d9_device_tests: instancing stream=%u divisor=%u begin\n", stream, divisor);
++    std::fflush(stderr);
+     const uint32_t dev = device(), color_stream = stream == 7 ? 6 : 7;
+     const float vertices[6][4] = {{-1, 1, 0.5f, 1}, {0, 1, 0.5f, 1},  {-1, -1, 0.5f, 1},
+                                   {0, 1, 0.5f, 1},  {0, -1, 0.5f, 1}, {-1, -1, 0.5f, 1}};
+@@ -337,6 +339,8 @@ static void instancing(uint32_t stream, uint32_t divisor) {
+     gpu_capture = true;
+     CHECK(call_method(dev, 82, {4, 0, 0, 6, 0, 2}) == 0);
+     gpu_capture = false;
++    std::fprintf(stderr, "d3d9_device_tests: captured instanced draw\n");
++    std::fflush(stderr);
+     CHECK(gpu_draws == before + 1 && captured.instance_count == 2 * divisor);
+     CHECK(captured.stream[stream].frequency == (HOST_D9_STREAM_INSTANCE | divisor));
+     CHECK(captured.stream[color_stream].frequency == (HOST_D9_STREAM_INSTANCE | 1));
+@@ -501,15 +505,25 @@ int main() {
+     g_scratch = heap_alloc(0x4000, true);
+     cpu_reset();
+     factory = call_shim(tramp("d3d9.dll", "Direct3DCreate9"), {32});
++    std::fprintf(stderr, "d3d9_device_tests: shader contracts\n"); std::fflush(stderr);
+     shader_contracts();
++    std::fprintf(stderr, "d3d9_device_tests: shader creation\n"); std::fflush(stderr);
+     shader_creation_seam();
++    std::fprintf(stderr, "d3d9_device_tests: lifetime\n"); std::fflush(stderr);
+     lifetime();
++    std::fprintf(stderr, "d3d9_device_tests: invalid programs\n"); std::fflush(stderr);
+     invalid_programs();
++    std::fprintf(stderr, "d3d9_device_tests: shader features\n"); std::fflush(stderr);
+     shader_features();
++    std::fprintf(stderr, "d3d9_device_tests: fpu reset\n"); std::fflush(stderr);
+     fpu_reset();
++    std::fprintf(stderr, "d3d9_device_tests: getters and limits\n"); std::fflush(stderr);
+     getters_and_limits();
++    std::fprintf(stderr, "d3d9_device_tests: resources\n"); std::fflush(stderr);
+     resource_lifetime();
++    std::fprintf(stderr, "d3d9_device_tests: buffer staging\n"); std::fflush(stderr);
+     buffer_staging();
++    std::fprintf(stderr, "d3d9_device_tests: fixed function\n"); std::fflush(stderr);
+     fixed_function();
+     for (uint32_t stream = 1; stream < 8; ++stream)
+         for (uint32_t divisor : {1u, 2u})
