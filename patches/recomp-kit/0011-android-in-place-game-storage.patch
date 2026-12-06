@@ -410,7 +410,7 @@ index 4c7987f..c8606c6 100644
              do {
                  switch (e.type) {
 diff --git a/host/launcher/launcher_ui.cpp b/host/launcher/launcher_ui.cpp
-index 5e3b14c..a6366ad 100644
+index 5e3b14c..a1e64d7 100644
 --- a/host/launcher/launcher_ui.cpp
 +++ b/host/launcher/launcher_ui.cpp
 @@ -106,6 +106,47 @@ void Launcher::evaluate(const std::string &root) {
@@ -561,7 +561,7 @@ index 5e3b14c..a6366ad 100644
          } else {
              Picked p;
              p.path = root;
-@@ -701,18 +747,19 @@ void Launcher::pointer(int x, int y, bool pressed) {
+@@ -701,18 +747,20 @@ void Launcher::pointer(int x, int y, bool pressed) {
  void Launcher::layout(int w, int h, int s, int top) {
      // One centred column under the text; two when one does not fit.
      const int n = int(buttons_.size());
@@ -583,11 +583,12 @@ index 5e3b14c..a6366ad 100644
 -    // Under the text when there is room, else as low as they fit.
 -    const int y0 = std::max(0, std::min(std::max(top, bottom - total), bottom - total));
 +    // Center the larger button group in the space below the status text.
-+    const int y0 = std::max(top, top + std::max(0, bottom - top - total) / 2);
++    const int y0 = std::max(0, std::min(top + std::max(0, bottom - top - total) / 2,
++                                       bottom - total));
      const int x0 = (w - (columns * bw + (columns - 1) * 16 * s)) / 2;
      for (int i = 0; i < n; ++i)
          buttons_[size_t(i)].rect = {x0 + (i % columns) * (bw + 16 * s),
-@@ -792,30 +839,42 @@ void Launcher::draw(Canvas &c, int s) {
+@@ -792,30 +840,42 @@ void Launcher::draw(Canvas &c, int s) {
          break;
      }
      std::vector<std::pair<std::string, Color>> lines;
