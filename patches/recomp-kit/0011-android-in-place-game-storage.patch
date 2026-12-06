@@ -410,15 +410,25 @@ index 4c7987f..c8606c6 100644
              do {
                  switch (e.type) {
 diff --git a/host/launcher/launcher_ui.cpp b/host/launcher/launcher_ui.cpp
-index 5e3b14c..72e781b 100644
+index 5e3b14c..a6366ad 100644
 --- a/host/launcher/launcher_ui.cpp
 +++ b/host/launcher/launcher_ui.cpp
-@@ -106,6 +106,37 @@ void Launcher::evaluate(const std::string &root) {
+@@ -106,6 +106,47 @@ void Launcher::evaluate(const std::string &root) {
      dirty_ = true;
  }
  
 +void Launcher::begin_check(const std::string &root) {
 +    countdown_ = 0;
++    // Desktop folder drops and pickers were synchronous before progress
++    // reporting. Keep their immediate behavior; Android shows the progress UI.
++    if (!info_.touch) {
++        evaluate(root);
++        if (status_.state == State::Ready)
++            remember_folder(info_.folders_file, status_.root);
++        screen_ = Screen::Main;
++        rebuild();
++        return;
++    }
 +    screen_ = Screen::Checking;
 +    {
 +        std::lock_guard<std::mutex> lock(shared_->m);
@@ -451,7 +461,7 @@ index 5e3b14c..72e781b 100644
  void Launcher::start(const std::string &known) {
      Status best;
      auto consider = [&](const std::string &root) {
-@@ -174,7 +205,7 @@ void Launcher::advance(double seconds) {
+@@ -174,7 +215,7 @@ void Launcher::advance(double seconds) {
  
  void Launcher::drop(const std::string &path) {
      countdown_ = 0;
@@ -460,7 +470,7 @@ index 5e3b14c..72e781b 100644
          return;
      OsStat st{};
      if (os_stat(path.c_str(), &st) != 0)
-@@ -187,11 +218,7 @@ void Launcher::drop(const std::string &path) {
+@@ -187,11 +228,7 @@ void Launcher::drop(const std::string &path) {
              show("No " + spec_.executable + " in " + path + " or the two folder levels below it.");
              return;
          }
@@ -473,7 +483,7 @@ index 5e3b14c..72e781b 100644
          return;
      }
      begin_import(p);
-@@ -220,7 +247,8 @@ void Launcher::rebuild() {
+@@ -220,7 +257,8 @@ void Launcher::rebuild() {
              for (size_t i = 0; i < found_.size() && i < 4; ++i)
                  if (found_[i] != status_.root)
                      add(kUseCandidate + int(i), "Use " + shorten(display(found_[i]), 44));
@@ -483,7 +493,7 @@ index 5e3b14c..72e781b 100644
                  add(kCopyIntoApp, "Copy into app storage");
          } else {
              const bool have = status_.state != State::NotFound;
-@@ -262,6 +290,8 @@ void Launcher::rebuild() {
+@@ -262,6 +300,8 @@ void Launcher::rebuild() {
      case Screen::About:
          add(kBack, "Back");
          break;
@@ -492,7 +502,7 @@ index 5e3b14c..72e781b 100644
      case Screen::Importing:
          add(kCancel, "Cancel");
          break;
-@@ -300,11 +330,7 @@ void Launcher::pick_then(bool folder, bool play_in_place) {
+@@ -300,11 +340,7 @@ void Launcher::pick_then(bool folder, bool play_in_place) {
                                 " or the two folder levels below it.");
                      return;
                  }
@@ -505,7 +515,7 @@ index 5e3b14c..72e781b 100644
                  return;
              }
              self->begin_import(picked[0]);
-@@ -382,18 +408,31 @@ void Launcher::tick() {
+@@ -382,18 +418,31 @@ void Launcher::tick() {
      // A picker result may start (and, run inline, finish) an import.
      for (auto &fn : posted)
          fn();
@@ -539,7 +549,7 @@ index 5e3b14c..72e781b 100644
      if (!done)
          return;
      platform_.import_activity(false, nullptr);
-@@ -453,10 +492,7 @@ void Launcher::activate(int id) {
+@@ -453,10 +502,7 @@ void Launcher::activate(int id) {
      if (id >= kUseCandidate && id < kUseCandidate + 100) {
          const std::string root = found_[size_t(id - kUseCandidate)];
          if (info_.plays_in_place) {
@@ -551,7 +561,7 @@ index 5e3b14c..72e781b 100644
          } else {
              Picked p;
              p.path = root;
-@@ -701,18 +737,19 @@ void Launcher::pointer(int x, int y, bool pressed) {
+@@ -701,18 +747,19 @@ void Launcher::pointer(int x, int y, bool pressed) {
  void Launcher::layout(int w, int h, int s, int top) {
      // One centred column under the text; two when one does not fit.
      const int n = int(buttons_.size());
@@ -577,7 +587,7 @@ index 5e3b14c..72e781b 100644
      const int x0 = (w - (columns * bw + (columns - 1) * 16 * s)) / 2;
      for (int i = 0; i < n; ++i)
          buttons_[size_t(i)].rect = {x0 + (i % columns) * (bw + 16 * s),
-@@ -792,30 +829,42 @@ void Launcher::draw(Canvas &c, int s) {
+@@ -792,30 +839,42 @@ void Launcher::draw(Canvas &c, int s) {
          break;
      }
      std::vector<std::pair<std::string, Color>> lines;
