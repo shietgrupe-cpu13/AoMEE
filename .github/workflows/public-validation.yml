@@ -47,6 +47,13 @@ jobs:
         run: |
           python -m venv .ci
           .ci/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements.lock
+      - name: Apply AoM no-return import recognition patch
+        working-directory: kit
+        run: |
+          git apply --unidiff-zero --ignore-whitespace --check \
+            ../patches/recomp-kit/0001-recognize-invalid-parameter-noreturn.patch
+          git apply --unidiff-zero --ignore-whitespace \
+            ../patches/recomp-kit/0001-recognize-invalid-parameter-noreturn.patch
       - name: Validate public game configuration without game inputs
         working-directory: kit
         run: |
