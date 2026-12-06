@@ -155,7 +155,7 @@ index 9bb226f..0b6e8a6 100644
  // ---------------------------------------------------------------------------
  // Import
 diff --git a/host/launcher/launcher_platform_android.cpp b/host/launcher/launcher_platform_android.cpp
-index e86d382..e3903b1 100644
+index 5eb64d9..0e46ef4 100644
 --- a/host/launcher/launcher_platform_android.cpp
 +++ b/host/launcher/launcher_platform_android.cpp
 @@ -1,7 +1,6 @@
@@ -180,7 +180,7 @@ index e86d382..e3903b1 100644
  
  namespace launcher {
  namespace {
-@@ -81,104 +82,25 @@ bool copy_fd(int from, int to) {
+@@ -81,98 +82,18 @@ bool copy_fd(int from, int to) {
      }
  }
  
@@ -275,9 +275,16 @@ index e86d382..e3903b1 100644
 -        i.can_pick_zip = true;
 +        i.can_pick_zip = false;
          i.can_open_folder = false;
+         i.can_diagnostics = true;
          i.touch = true;
 -        i.import_root = external_ + "/game";
          i.profile_dir = host_layout().profile_dir;
+         i.launcher_background = external_ + "/launcher/aomee-launcher-background.bmp";
+         JNIEnv *e = env();
+@@ -182,12 +103,13 @@ class AndroidPlatform final : public Platform {
+         i.build_version = cstr(e, version_name);
+         if (version_name)
+             e->DeleteLocalRef(version_name);
 -        i.drop_hint = "Or copy the game folder from a computer over USB into " + external_ +
 -                      " (any folder name), then open the app again.";
 +        i.folders_file = host_layout().profile_dir + "/game-folders.txt";
@@ -291,7 +298,7 @@ index e86d382..e3903b1 100644
      }
      void pick_zip(PickDone done) override {
          pick(kPickZip, "", wrap(std::move(done), false));
-@@ -230,34 +152,57 @@ class AndroidPlatform final : public Platform {
+@@ -239,34 +161,57 @@ class AndroidPlatform final : public Platform {
          });
      }
      std::unique_ptr<Source> open(const Picked &p, std::string *error) override {
@@ -370,7 +377,7 @@ index e86d382..e3903b1 100644
          }
          return found;
      }
-@@ -350,6 +295,8 @@ extern "C" JNIEXPORT void JNICALL Java_dev_recompkit_RecompActivity_nativePicked
+@@ -374,6 +319,8 @@ extern "C" JNIEXPORT void JNICALL Java_dev_recompkit_RecompActivity_nativePicked
          launcher::Picked p;
          p.uri = launcher::cstr(e, u);
          p.name = launcher::cstr(e, nm);
@@ -380,10 +387,10 @@ index e86d382..e3903b1 100644
          e->DeleteLocalRef(u);
          e->DeleteLocalRef(nm);
 diff --git a/host/launcher/launcher_sdl.cpp b/host/launcher/launcher_sdl.cpp
-index 9631048..807253c 100644
+index 4c7987f..c8606c6 100644
 --- a/host/launcher/launcher_sdl.cpp
 +++ b/host/launcher/launcher_sdl.cpp
-@@ -177,7 +177,7 @@ std::string run(SDL_Window *window, gpu::Device *device, void *native_surface, P
+@@ -197,7 +197,7 @@ std::string run(SDL_Window *window, gpu::Device *device, void *native_surface, P
      uint64_t next_step = SDL_GetTicksNS() + 500000000ull;
      while (!launcher.finished() && !launcher.quit()) {
          if (script_step < script.size() && SDL_GetTicksNS() >= next_step &&
@@ -392,7 +399,7 @@ index 9631048..807253c 100644
              const std::string &k = script[script_step++];
              next_step = SDL_GetTicksNS() + 300000000ull;
              fprintf(stderr, "[launcher] script: %s\n", k.c_str());
-@@ -201,7 +201,8 @@ std::string run(SDL_Window *window, gpu::Device *device, void *native_surface, P
+@@ -221,7 +221,8 @@ std::string run(SDL_Window *window, gpu::Device *device, void *native_surface, P
                  launcher.drop(k.substr(5));
          }
          SDL_Event e;
@@ -403,10 +410,10 @@ index 9631048..807253c 100644
              do {
                  switch (e.type) {
 diff --git a/host/launcher/launcher_ui.cpp b/host/launcher/launcher_ui.cpp
-index f7ddae4..38fb8c3 100644
+index 5e3b14c..4232c57 100644
 --- a/host/launcher/launcher_ui.cpp
 +++ b/host/launcher/launcher_ui.cpp
-@@ -105,6 +105,37 @@ void Launcher::evaluate(const std::string &root) {
+@@ -106,6 +106,37 @@ void Launcher::evaluate(const std::string &root) {
      dirty_ = true;
  }
  
@@ -444,7 +451,7 @@ index f7ddae4..38fb8c3 100644
  void Launcher::start(const std::string &known) {
      Status best;
      auto consider = [&](const std::string &root) {
-@@ -173,7 +204,7 @@ void Launcher::advance(double seconds) {
+@@ -174,7 +205,7 @@ void Launcher::advance(double seconds) {
  
  void Launcher::drop(const std::string &path) {
      countdown_ = 0;
@@ -453,7 +460,7 @@ index f7ddae4..38fb8c3 100644
          return;
      OsStat st{};
      if (os_stat(path.c_str(), &st) != 0)
-@@ -186,11 +217,7 @@ void Launcher::drop(const std::string &path) {
+@@ -187,11 +218,7 @@ void Launcher::drop(const std::string &path) {
              show("No " + spec_.executable + " in " + path + " or the two folder levels below it.");
              return;
          }
@@ -466,7 +473,7 @@ index f7ddae4..38fb8c3 100644
          return;
      }
      begin_import(p);
-@@ -219,7 +246,8 @@ void Launcher::rebuild() {
+@@ -220,7 +247,8 @@ void Launcher::rebuild() {
              for (size_t i = 0; i < found_.size() && i < 4; ++i)
                  if (found_[i] != status_.root)
                      add(kUseCandidate + int(i), "Use " + shorten(display(found_[i]), 44));
@@ -476,8 +483,8 @@ index f7ddae4..38fb8c3 100644
                  add(kCopyIntoApp, "Copy into app storage");
          } else {
              const bool have = status_.state != State::NotFound;
-@@ -249,6 +277,8 @@ void Launcher::rebuild() {
-             add(kOpenFolder + 1000, "Open saves folder");
+@@ -262,6 +290,8 @@ void Launcher::rebuild() {
+     case Screen::About:
          add(kBack, "Back");
          break;
 +    case Screen::Checking:
@@ -485,7 +492,7 @@ index f7ddae4..38fb8c3 100644
      case Screen::Importing:
          add(kCancel, "Cancel");
          break;
-@@ -287,11 +317,7 @@ void Launcher::pick_then(bool folder, bool play_in_place) {
+@@ -300,11 +330,7 @@ void Launcher::pick_then(bool folder, bool play_in_place) {
                                 " or the two folder levels below it.");
                      return;
                  }
@@ -498,7 +505,7 @@ index f7ddae4..38fb8c3 100644
                  return;
              }
              self->begin_import(picked[0]);
-@@ -369,18 +395,31 @@ void Launcher::tick() {
+@@ -382,18 +408,31 @@ void Launcher::tick() {
      // A picker result may start (and, run inline, finish) an import.
      for (auto &fn : posted)
          fn();
@@ -532,7 +539,7 @@ index f7ddae4..38fb8c3 100644
      if (!done)
          return;
      platform_.import_activity(false, nullptr);
-@@ -440,10 +479,7 @@ void Launcher::activate(int id) {
+@@ -453,10 +492,7 @@ void Launcher::activate(int id) {
      if (id >= kUseCandidate && id < kUseCandidate + 100) {
          const std::string root = found_[size_t(id - kUseCandidate)];
          if (info_.plays_in_place) {
@@ -544,7 +551,7 @@ index f7ddae4..38fb8c3 100644
          } else {
              Picked p;
              p.path = root;
-@@ -657,18 +693,18 @@ void Launcher::pointer(int x, int y, bool pressed) {
+@@ -701,18 +737,18 @@ void Launcher::pointer(int x, int y, bool pressed) {
  void Launcher::layout(int w, int h, int s, int top) {
      // One centred column under the text; two when one does not fit.
      const int n = int(buttons_.size());
@@ -568,7 +575,7 @@ index f7ddae4..38fb8c3 100644
      const int x0 = (w - (columns * bw + (columns - 1) * 16 * s)) / 2;
      for (int i = 0; i < n; ++i)
          buttons_[size_t(i)].rect = {x0 + (i % columns) * (bw + 16 * s),
-@@ -737,30 +773,42 @@ void Launcher::draw(Canvas &c, int s) {
+@@ -792,30 +828,42 @@ void Launcher::draw(Canvas &c, int s) {
          break;
      }
      std::vector<std::pair<std::string, Color>> lines;
@@ -622,19 +629,19 @@ index f7ddae4..38fb8c3 100644
          py += c.paragraph(px, py, pw, message_, 2 * s, kText);
      } else {
 diff --git a/host/launcher/launcher_ui.h b/host/launcher/launcher_ui.h
-index 8b1b61b..c0f815d 100644
+index 5bfc08d..a32815f 100644
 --- a/host/launcher/launcher_ui.h
 +++ b/host/launcher/launcher_ui.h
-@@ -78,7 +78,7 @@ class Platform {
+@@ -84,7 +84,7 @@ class Platform {
      virtual void run_in_background(std::function<void()> work);
  };
  
--enum class Screen { Main, Manage, Importing, Message };
-+enum class Screen { Main, Manage, Checking, Importing, Message };
+-enum class Screen { Main, Manage, Diagnostics, About, Importing, Message };
++enum class Screen { Main, Manage, Diagnostics, About, Checking, Importing, Message };
  enum class Key { Up, Down, Left, Right, Next, Previous, Activate, Back };
  
  enum Action : int {
-@@ -165,6 +165,7 @@ class Launcher {
+@@ -176,6 +176,7 @@ class Launcher {
    private:
      void rebuild();
      void evaluate(const std::string &root);
@@ -642,7 +649,7 @@ index 8b1b61b..c0f815d 100644
      void pick_then(bool folder, bool play_in_place);
      void begin_import(const Picked &p);
      void show(const std::string &text);
-@@ -191,6 +192,8 @@ class Launcher {
+@@ -203,6 +204,8 @@ class Launcher {
          std::mutex m;
          std::vector<std::function<void()>> posted;
          Progress progress;
@@ -652,10 +659,10 @@ index 8b1b61b..c0f815d 100644
          ImportOutcome outcome;
      };
 diff --git a/host/sdl/main.cpp b/host/sdl/main.cpp
-index 949cc68..4fb4662 100644
+index 9dcce7e..f168827 100644
 --- a/host/sdl/main.cpp
 +++ b/host/sdl/main.cpp
-@@ -1877,7 +1877,7 @@ int main(int argc, char **argv) {
+@@ -1880,7 +1880,7 @@ int main(int argc, char **argv) {
      std::string game_error;
  #ifdef __ANDROID__
      platform_ui_init_hints(); // stdout and stderr reach logcat from here on
@@ -664,7 +671,7 @@ index 949cc68..4fb4662 100644
      // SDL's Java glue has initialized the app-specific external files path
      // before SDL_main. Resolve it before host_layout caches a profile path.
      const char *external = SDL_GetAndroidExternalStoragePath();
-@@ -1899,7 +1899,7 @@ int main(int argc, char **argv) {
+@@ -1902,7 +1902,7 @@ int main(int argc, char **argv) {
          if (!resources || !*resources)
              os_setenv("RECOMP_RESOURCES_DIR", data_root.c_str());
          game = game_path_resolve(nullptr, data_root.c_str());
@@ -674,7 +681,7 @@ index 949cc68..4fb4662 100644
              SDL_Log("[android] game data: %s", game.exe.c_str());
      }
 diff --git a/platform/android/app/src/main/AndroidManifest.xml.in b/platform/android/app/src/main/AndroidManifest.xml.in
-index d34bc4e..5b5abaf 100644
+index c9c8248..f958cd8 100644
 --- a/platform/android/app/src/main/AndroidManifest.xml.in
 +++ b/platform/android/app/src/main/AndroidManifest.xml.in
 @@ -3,6 +3,9 @@
@@ -687,16 +694,7 @@ index d34bc4e..5b5abaf 100644
      <!-- The launcher's import keeps running in a foreground service. -->
      <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
      <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-@@ -10,7 +13,7 @@
-     <!-- Device rumble and button taps (host/sdl/platform_ui_desktop.cpp). -->
-     <uses-permission android:name="android.permission.VIBRATE" />
-     <application android:label="@string/app_name"
--        android:requestLegacyExternalStorage="false"
-+        android:requestLegacyExternalStorage="true"
-         android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
-         android:hardwareAccelerated="true">
-         <activity android:name="dev.recompkit.RecompActivity"
-@@ -22,12 +25,6 @@
+@@ -25,12 +28,6 @@
                  <action android:name="android.intent.action.MAIN" />
                  <category android:name="android.intent.category.LAUNCHER" />
              </intent-filter>
@@ -707,16 +705,14 @@ index d34bc4e..5b5abaf 100644
 -                <data android:scheme="content" android:mimeType="application/zip" />
 -            </intent-filter>
          </activity>
-         <service android:name="dev.recompkit.ImportService"
-             android:foregroundServiceType="dataSync"
+         <provider android:name="dev.recompkit.DiagnosticsProvider"
+             android:authorities="${applicationId}.diagnostics"
 diff --git a/platform/android/app/src/main/java/dev/recompkit/RecompActivity.java b/platform/android/app/src/main/java/dev/recompkit/RecompActivity.java
-index 4c2fa4e..32da7a1 100644
+index d633075..13473de 100644
 --- a/platform/android/app/src/main/java/dev/recompkit/RecompActivity.java
 +++ b/platform/android/app/src/main/java/dev/recompkit/RecompActivity.java
-@@ -1,18 +1,21 @@
- package dev.recompkit;
- 
--import android.content.ContentResolver;
+@@ -5,17 +5,21 @@ import android.content.ClipData;
+ import android.content.ClipboardManager;
  import android.content.Context;
  import android.content.Intent;
 +import android.app.AlertDialog;
@@ -725,6 +721,7 @@ index 4c2fa4e..32da7a1 100644
  import android.net.Uri;
  import android.os.Build;
 +import android.os.Environment;
+ import android.os.Process;
  import android.os.ParcelFileDescriptor;
  import android.os.VibrationEffect;
  import android.os.Vibrator;
@@ -737,15 +734,15 @@ index 4c2fa4e..32da7a1 100644
  import android.view.HapticFeedbackConstants;
  import android.view.WindowManager;
  
-@@ -22,6 +25,7 @@ import java.io.InputStream;
- import java.io.OutputStream;
+@@ -31,6 +35,7 @@ import java.util.zip.ZipEntry;
+ import java.util.zip.ZipOutputStream;
  import java.util.ArrayList;
  import java.util.Arrays;
 +import java.util.Collections;
  import java.util.HashSet;
  
  import org.libsdl.app.SDLActivity;
-@@ -39,6 +43,9 @@ public class RecompActivity extends SDLActivity {
+@@ -48,6 +53,9 @@ public class RecompActivity extends SDLActivity {
  
      static RecompActivity sActivity;
      static String sViewUri;
@@ -755,8 +752,8 @@ index 4c2fa4e..32da7a1 100644
  
      /** A picker answered: `uris` is empty when the player cancelled. */
      static native void nativePicked(int request, String[] uris, String[] names);
-@@ -75,6 +82,27 @@ public class RecompActivity extends SDLActivity {
-         takeViewIntent(getIntent());
+@@ -125,6 +133,27 @@ public class RecompActivity extends SDLActivity {
+         }
      }
  
 +    @Override
@@ -783,7 +780,7 @@ index 4c2fa4e..32da7a1 100644
      /**
       * The game's on-screen control layouts, from the APK's assets to the app's
       * external files folder, where the native side reads them as
-@@ -197,10 +225,16 @@ public class RecompActivity extends SDLActivity {
+@@ -247,10 +276,16 @@ public class RecompActivity extends SDLActivity {
              return;
          }
          a.runOnUiThread(() -> {
@@ -803,7 +800,7 @@ index 4c2fa4e..32da7a1 100644
                  intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                  intent.addCategory(Intent.CATEGORY_OPENABLE);
                  intent.setType("application/zip");
-@@ -220,6 +254,152 @@ public class RecompActivity extends SDLActivity {
+@@ -270,6 +305,152 @@ public class RecompActivity extends SDLActivity {
          });
      }
  
@@ -956,7 +953,7 @@ index 4c2fa4e..32da7a1 100644
      @Override
      protected void onActivityResult(int requestCode, int resultCode, Intent data) {
          if (requestCode < PICK_TREE || requestCode > CREATE_EXPORT) {
-@@ -231,12 +411,6 @@ public class RecompActivity extends SDLActivity {
+@@ -281,12 +462,6 @@ public class RecompActivity extends SDLActivity {
              return;
          }
          Uri uri = data.getData();
@@ -969,7 +966,7 @@ index 4c2fa4e..32da7a1 100644
          nativePicked(requestCode, new String[] {uri.toString()}, new String[] {displayName(uri)});
      }
  
-@@ -262,50 +436,6 @@ public class RecompActivity extends SDLActivity {
+@@ -312,50 +487,6 @@ public class RecompActivity extends SDLActivity {
          }
      }
  

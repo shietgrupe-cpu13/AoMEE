@@ -53,34 +53,9 @@ jobs:
         working-directory: kit
         run: |
           for patch in ../patches/recomp-kit/*.patch; do
-            if [[ "$patch" == *0011-android-in-place-game-storage.patch ]]; then
-              mkdir -p ../patch-context/base ../patch-context/conflict
-              for file in host/launcher/launcher_platform_android.cpp host/launcher/launcher_ui.cpp host/launcher/launcher_ui.h host/launcher/launcher_sdl.cpp host/launcher/launcher.cpp host/launcher/launcher.h host/sdl/main.cpp host/game_path.cpp platform/android/app/src/main/AndroidManifest.xml.in platform/android/app/src/main/java/dev/recompkit/RecompActivity.java; do
-                mkdir -p "../patch-context/base/$(dirname "$file")"
-                cp "$file" "../patch-context/base/$file"
-              done
-              if ! git apply --3way --index "$patch"; then
-                git status --short
-                git diff --cc -- host/launcher/launcher_platform_android.cpp host/launcher/launcher_ui.cpp host/launcher/launcher_ui.h platform/android/app/src/main/AndroidManifest.xml.in platform/android/app/src/main/java/dev/recompkit/RecompActivity.java
-                for file in host/launcher/launcher_platform_android.cpp host/launcher/launcher_ui.cpp host/launcher/launcher_ui.h platform/android/app/src/main/AndroidManifest.xml.in platform/android/app/src/main/java/dev/recompkit/RecompActivity.java; do
-                  mkdir -p "../patch-context/conflict/$(dirname "$file")"
-                  cp "$file" "../patch-context/conflict/$file"
-                done
-                exit 1
-              fi
-            else
-              git apply --index --unidiff-zero --ignore-whitespace --check "$patch"
-              git apply --index --unidiff-zero --ignore-whitespace "$patch"
-            fi
+            git apply --unidiff-zero --ignore-whitespace --check "$patch"
+            git apply --unidiff-zero --ignore-whitespace "$patch"
           done
-      - name: Save launcher patch merge inputs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: aomee-patch-context-${{ github.run_id }}
-          path: patch-context/
-          if-no-files-found: ignore
-          retention-days: 1
       - name: Validate public game configuration without game inputs
         working-directory: kit
         run: |
@@ -146,16 +121,8 @@ jobs:
         run: |
           set -euo pipefail
           for patch in patches/recomp-kit/*.patch; do
-            if [[ "$patch" == *0011-android-in-place-game-storage.patch ]]; then
-              if ! git -C kit apply --3way --index "../$patch"; then
-                git -C kit status --short
-                git -C kit diff --cc -- host/launcher/launcher_platform_android.cpp host/launcher/launcher_ui.cpp host/launcher/launcher_ui.h platform/android/app/src/main/AndroidManifest.xml.in platform/android/app/src/main/java/dev/recompkit/RecompActivity.java
-                exit 1
-              fi
-            else
-              git -C kit apply --index --unidiff-zero --ignore-whitespace --check "../$patch"
-              git -C kit apply --index --unidiff-zero --ignore-whitespace "../$patch"
-            fi
+            git -C kit apply --unidiff-zero --ignore-whitespace --check "../$patch"
+            git -C kit apply --unidiff-zero --ignore-whitespace "../$patch"
           done
       - name: Identify native compiler cache inputs
         id: native-cache
@@ -199,16 +166,8 @@ jobs:
         run: |
           set -euo pipefail
           for patch in patches/recomp-kit/*.patch; do
-            if [[ "$patch" == *0011-android-in-place-game-storage.patch ]]; then
-              if ! git -C kit apply --3way --index "../$patch"; then
-                git -C kit status --short
-                git -C kit diff --cc -- host/launcher/launcher_platform_android.cpp host/launcher/launcher_ui.cpp host/launcher/launcher_ui.h platform/android/app/src/main/AndroidManifest.xml.in platform/android/app/src/main/java/dev/recompkit/RecompActivity.java
-                exit 1
-              fi
-            else
-              git -C kit apply --index --unidiff-zero --ignore-whitespace --check "../$patch"
-              git -C kit apply --index --unidiff-zero --ignore-whitespace "../$patch"
-            fi
+            git -C kit apply --unidiff-zero --ignore-whitespace --check "../$patch"
+            git -C kit apply --unidiff-zero --ignore-whitespace "../$patch"
           done
       - name: Identify exact kit/toolchain inputs
         id: identity
