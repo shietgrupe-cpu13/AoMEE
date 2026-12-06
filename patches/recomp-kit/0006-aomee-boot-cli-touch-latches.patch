@@ -635,9 +635,18 @@ index 949cc68..9dcce7e 100644
              if (const char *dump = recomp_env("LAUNCHER_DUMP")) {
                  options.dump_path = dump;
 diff --git a/host/tests/controls_tests.cpp b/host/tests/controls_tests.cpp
-index d7d1e23..3399b21 100644
+index d7d1e23..6cc3f9c 100644
 --- a/host/tests/controls_tests.cpp
 +++ b/host/tests/controls_tests.cpp
+@@ -905,7 +905,7 @@ static void test_router_cancel_all_releases_everything() {
+     const uint32_t gen = r.generation();
+ 
+     r.cancel_all(rec);
+-    CHECK((rec.calls == std::vector<std::string>{"k4-", "k225-"}));
++    CHECK((rec.calls == std::vector<std::string>{"k225-", "k4-"}));
+     CHECK(!r.owns(1) && !r.owns(2));
+     CHECK(r.lit() == 0);
+     CHECK(r.generation() != gen);
 @@ -982,12 +982,9 @@ static void test_router_finger_cancel_on_held_modifier() {
      CHECK(r.generation() != gen);
  }
@@ -660,14 +669,14 @@ index d7d1e23..3399b21 100644
      CHECK(r.finger_down(2, ax, ay, 0, rec));
 -    CHECK((rec.calls == std::vector<std::string>{"k4+", "tap", "k4+", "tap"}));
 +    CHECK((rec.calls == std::vector<std::string>{"k4+", "tap", "tap"}));
-     rec.calls.clear();
- 
--    CHECK(r.finger_up(1, 10, rec)); // the first lift already releases the key
++    rec.calls.clear();
++
 +    CHECK(r.finger_up(1, 10, rec));
 +    CHECK(rec.calls.empty()); // one finger still owns the held key
 +    CHECK(r.owns(2));
-+    rec.calls.clear();
-+
+     rec.calls.clear();
+ 
+-    CHECK(r.finger_up(1, 10, rec)); // the first lift already releases the key
 +    CHECK(r.finger_up(2, 20, rec)); // final owner releases the key
      CHECK((rec.calls == std::vector<std::string>{"k4-"}));
 -    CHECK(r.owns(2)); // the second finger is still tracked, sitting on an already-released key
@@ -705,10 +714,49 @@ index d7d1e23..3399b21 100644
      test_router_state_out_of_range_is_zero();
      test_stick_output();
 diff --git a/host/tests/input_touch_tests.cpp b/host/tests/input_touch_tests.cpp
-index fecf3f9..e1a052e 100644
+index fecf3f9..b51c83f 100644
 --- a/host/tests/input_touch_tests.cpp
 +++ b/host/tests/input_touch_tests.cpp
-@@ -282,17 +282,91 @@ static void test_drag_is_left_drag() {
+@@ -202,7 +202,7 @@ static void test_long_press_is_right_click() {
+           !out[2].down);
+ }
+ 
+-static void test_long_press_then_drag_is_a_wheel_button_drag() {
++static void test_long_press_then_drag_is_box_selection() {
+     TouchMapper m;
+     std::vector<TouchAction> out;
+     m.finger_down({1, 50, 60}, 0, &out);
+@@ -211,20 +211,21 @@ static void test_long_press_then_drag_is_a_wheel_button_drag() {
+     m.finger_motion({1, 55, 62}, 400 * MS, &out);
+     CHECK(out.empty()); // still resting
+     m.finger_motion({1, 120, 90}, 500 * MS, &out);
+-    CHECK(out.size() == 2);
+-    CHECK(out[0].kind == TouchAction::Button && out[0].button == 2 && out[0].down &&
+-          out[0].x == 50 && out[0].y == 60);
+-    CHECK(out[1].kind == TouchAction::Motion && out[1].x == 120 && !out[1].place);
++    CHECK(out.size() == 3);
++    CHECK(out[0].kind == TouchAction::Motion && out[0].place && out[0].x == 50 && out[0].y == 60);
++    CHECK(out[1].kind == TouchAction::Button && out[1].button == 0 && out[1].down &&
++          out[1].x == 50 && out[1].y == 60);
++    CHECK(out[2].kind == TouchAction::Motion && out[2].place && out[2].x == 120 && out[2].y == 90);
+     out.clear();
+     m.finger_motion({1, 125, 92}, 600 * MS, &out);
+-    CHECK(out.size() == 1 && !out[0].place);
++    CHECK(out.size() == 1 && out[0].kind == TouchAction::Motion && out[0].place);
+     out.clear();
+     m.finger_up({1, 130, 95}, 900 * MS, &out);
+-    CHECK(out.size() == 2 && out[0].kind == TouchAction::Motion && !out[0].place &&
+-          out[1].kind == TouchAction::Button && out[1].button == 2 && !out[1].down);
++    CHECK(out.size() == 2 && out[0].kind == TouchAction::Motion && out[0].place &&
++          out[1].kind == TouchAction::Button && out[1].button == 0 && !out[1].down);
+     out.clear();
+     m.tick(2000 * MS, &out);
+-    CHECK(out.empty()); // no right click after a drag
++    CHECK(out.empty()); // selection drag must not turn into an extra right click
+ }
+ 
+ static void test_edge_hold_scrolls_then_moves_the_cursor_inside() {
+@@ -282,17 +283,91 @@ static void test_drag_is_left_drag() {
      m.finger_down({1, 10, 10}, 0, &out);
      m.finger_motion({1, 20, 10}, 20 * MS, &out);
      CHECK(out.empty()); // under the travel threshold
@@ -802,7 +850,36 @@ index fecf3f9..e1a052e 100644
  static void test_two_finger_drag_pans_with_arrows() {
      TouchMapper m;
      std::vector<TouchAction> out;
-@@ -541,6 +615,11 @@ int main() {
+@@ -445,7 +520,9 @@ static void test_a_cancelled_drag_releases_where_it_was() {
+     m.set_bounds(1000, 800);
+     std::vector<TouchAction> out;
+     m.finger_down({1, 500, 400}, 0, &out);
+-    m.finger_motion({1, 540, 400}, 50 * MS, &out); // beyond the tap travel: a drag
++    m.tick(360 * MS, &out); // a stationary hold arms box selection
++    out.clear();
++    m.finger_motion({1, 540, 400}, 400 * MS, &out); // held first, then moved: a selection drag
+     CHECK(out.size() == 3 && out[1].kind == TouchAction::Button && out[1].down);
+     out.clear();
+     m.finger_cancel(1, &out);
+@@ -453,7 +530,9 @@ static void test_a_cancelled_drag_releases_where_it_was() {
+           out[0].x == 540 && out[0].y == 400);
+     out.clear();
+     m.finger_down({2, 300, 300}, 1000 * MS, &out);
+-    m.finger_motion({2, 300, 350}, 1050 * MS, &out);
++    m.tick(1360 * MS, &out);
++    out.clear();
++    m.finger_motion({2, 300, 350}, 1400 * MS, &out);
+     out.clear();
+     m.cancel_all(&out);
+     CHECK(out.size() == 1 && out[0].kind == TouchAction::Button && !out[0].down &&
+@@ -535,12 +614,17 @@ int main() {
+     test_tap_is_left_click();
+     test_a_new_finger_releases_a_held_click_first();
+     test_long_press_is_right_click();
+-    test_long_press_then_drag_is_a_wheel_button_drag();
++    test_long_press_then_drag_is_box_selection();
+     test_edge_hold_scrolls_then_moves_the_cursor_inside();
+     test_tap_near_an_edge_clicks_at_the_finger();
      test_no_bounds_means_no_snapping();
      test_origin_moves_the_edges_onto_the_game_rectangle();
      test_drag_is_left_drag();
