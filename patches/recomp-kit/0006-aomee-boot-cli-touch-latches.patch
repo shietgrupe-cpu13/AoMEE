@@ -1328,40 +1328,6 @@ index 7ecc559..211162f 100644
              (game / "game.toml").write_text(
                  base + '\n[controls]\npad = "native"\n[controls.native]\nattached_only = true\n')
              cfg = game_config.load(game)
-diff --git a/tools/build.py b/tools/build.py
-index 71aa7a3..a42888c 100644
---- a/tools/build.py
-+++ b/tools/build.py
-@@ -418,9 +418,7 @@ def web_site(game_dir, build_root, preset, cfg):
- 
- def parse_args(argv, system=None):
-     parser = argparse.ArgumentParser(description=__doc__)
--    parser.add_argument("--regenerate", action="store_true", help="Regenerate translated C before building")
--    parser.add_argument("--translate-only", action="store_true",
--                        help="Regenerate and atomically publish translated C without configuring or compiling")
-+    parser.add_argument("--regenerate", action="store_true", help="Regenerate and compile translated C")
-     parser.add_argument("--allow-table-gaps", metavar="REASON", default=None,
-                         help="Accept jump-table sites the translator cannot decode (passed to translate.py)")
-     parser.add_argument("--forget", metavar="ADDR[,ADDR...]", default=None,
-@@ -454,8 +452,6 @@ def parse_args(argv, system=None):
-         parser.error("--target ios needs --team or RECOMP_IOS_TEAM")
-     if args.stub and (args.config == "Debug" or args.regenerate):
-         parser.error("--stub cannot be combined with --config Debug or --regenerate")
--    if args.translate_only and (not args.regenerate or args.stub or args.target not in NEEDS_GEN):
--        parser.error("--translate-only requires --regenerate and a non-stub target that uses generated code")
-     if not args.game_dir.is_absolute():
-         parser.error("--game-dir must be absolute: %s" % args.game_dir)
-     if not (args.game_dir / "game.toml").is_file():
-@@ -503,9 +499,6 @@ def main():
-                     temporary = header.with_suffix(".h.new")
-                     temporary.write_bytes(current)
-                     temporary.replace(header)
--            if args.translate_only:
--                print("Translation published; native configure and compile skipped.")
--                return
-             if args.target == "ios":
-                 if not args.stub and not (args.build_root / "recomp/gen/table.c").is_file():
-                     parser.error("No translation in %s/recomp/gen; run tools/build.py --regenerate on macOS first"
 diff --git a/tools/game_config.py b/tools/game_config.py
 index f824be6..4ab51f4 100644
 --- a/tools/game_config.py
@@ -1386,22 +1352,3 @@ index f824be6..4ab51f4 100644
          raise ValueError("%s: [controls] default_layout must be one of %s, not %r"
                           % (source, ", ".join(CONTROLS_LAYOUTS), controls["default_layout"]))
      pad = controls.setdefault("pad", "mapped")
-diff --git a/tools/tests/test_build.py b/tools/tests/test_build.py
-index b441d54..37d7c14 100644
---- a/tools/tests/test_build.py
-+++ b/tools/tests/test_build.py
-@@ -106,14 +106,6 @@ def test_android_target_selects_the_ndk_preset(system):
-     assert build.TARGETS["android"] == ["recomp_app"]
- 
- 
--def test_translate_only_requires_an_explicit_regenerated_game_build():
--    args, _ = build.parse_args(["--target", "android", "--regenerate", "--translate-only"])
--    assert args.translate_only
--    assert args.regenerate
--    with pytest.raises(SystemExit, match="2"):
--        build.parse_args(["--target", "android", "--translate-only"])
--
--
- @pytest.mark.parametrize("devices, console, actions", [
-     ("", True, []),
-     ("phone\toffline\nlocked\tunauthorized\n", True, []),
