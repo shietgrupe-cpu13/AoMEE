@@ -1,13 +1,35 @@
+diff --git a/tools/recomp/tests/test_translate_driver.py b/tools/recomp/tests/test_translate_driver.py
+index c3b51f9..f2a51b2 100644
+--- a/tools/recomp/tests/test_translate_driver.py
++++ b/tools/recomp/tests/test_translate_driver.py
+@@ -1977,3 +1977,9 @@ def test_flags_end_at_calls_and_returns_unless_a_caller_reads_them(tmp_path, mon
+ 
+     assert "eflags_zf" not in body(plain)
+     assert "eflags_zf" in body(helper)
++
++
++def test_xadd_defines_arithmetic_flags_for_liveness():
++    """The XADD at AoMX 0050ab34 sets flags consumed by JNZ at 0050ab39."""
++    ins = T.parse_listing_text("00401000  XADD.LOCK dword ptr [ECX],EDX\n")[0]
++    assert T.flag_effect(ins) == (T.ARITH_ALL, T.NO_FLAGS)
 diff --git a/tools/recomp/tests/test_translate_noreturn.py b/tools/recomp/tests/test_translate_noreturn.py
 index b97e63a..d15d288 100644
 --- a/tools/recomp/tests/test_translate_noreturn.py
 +++ b/tools/recomp/tests/test_translate_noreturn.py
-@@ -20 +20,3 @@ HALT, FN = 0x00401000, 0x00401100
+@@ -17,7 +17,8 @@ from test_translate_insns import NoImage, Opts  # noqa: E402
+ HALT, FN = 0x00401000, 0x00401100
+ 
+ 
 -@pytest.mark.parametrize("name", ["ExitProcess", "ExitThread", "FatalExit", "FatalAppExitA"])
 +@pytest.mark.parametrize("name", ["ExitProcess", "ExitThread", "FatalExit", "FatalAppExitA",
-+                                   "_invalid_parameter_noinfo_noreturn",
-+                                   "exit"])
-@@ -46,0 +48,18 @@ def test_imports_that_can_return_keep_their_successor(name):
++                                   "_invalid_parameter_noinfo_noreturn", "exit"])
+ def test_import_slot_ends_recovery_and_emission(name):
+     from test_translate_driver import synthetic_image
+     slot = 0x401800
+@@ -44,6 +45,24 @@ def test_imports_that_can_return_keep_their_successor(name):
+     assert [ins.mnem for ins in image.recover(FN,set())] == ["CALL","NOP","RET"]
+ 
+ 
 +def test_scrt_fastfail_does_not_return_even_with_a_fallback_ret():
 +    helper = T.Function(HALT, "___scrt_fastfail", 1,
 +                        T.parse_listing_text("00401000  RET\n"))
@@ -26,31 +48,68 @@ index b97e63a..d15d288 100644
 +    assert tr.unmodelled == [(FN, "XGETBV: guest CPUID does not advertise OSXSAVE")]
 +
 +
+ def translate(listing, entries=()):
+     tr = T.Translator(NoImage(), {FN, HALT}, Opts())
+     tr.noreturn_callees = {HALT}
 diff --git a/tools/recomp/translate.py b/tools/recomp/translate.py
-index d623b7a..af652d8 100644
+index d623b7a..920d52b 100644
 --- a/tools/recomp/translate.py
 +++ b/tools/recomp/translate.py
-@@ -2095 +2095,4 @@ NORETURN_IMPORTS = frozenset(("RaiseException", "ExitProcess", "TerminateProcess
+@@ -857,6 +857,8 @@ SHIFT_COUNT_INDEX = {"SHL": 1, "SHR": 1, "SAR": 1, "ROL": 1, "ROR": 1,
+ # mnemonic -> (defs, uses)
+ FLAG_EFFECT = {
+     "ADD": (ARITH_ALL, NO_FLAGS),
++    # AoMX 0050aaa0's XADD at 0050ab34 feeds JNZ at 0050ab39.
++    "XADD": (ARITH_ALL, NO_FLAGS),
+     "SUB": (ARITH_ALL, NO_FLAGS),
+     "CMP": (ARITH_ALL, NO_FLAGS),
+     "CMPXCHG8B": (frozenset(("zf",)), NO_FLAGS),
+@@ -2092,7 +2094,10 @@ def seh_frame_sites(fn, image=None):
+ 
+ 
+ NORETURN_IMPORTS = frozenset(("RaiseException", "ExitProcess", "TerminateProcess",
 -                              "ExitThread", "FatalAppExitA", "FatalExit", "_CxxThrowException"))
 +                              "ExitThread", "FatalAppExitA", "FatalExit",
 +                              "_CxxThrowException", "_invalid_parameter_noinfo_noreturn",
 +                              "exit"))
 +NORETURN_FUNCTIONS = frozenset(("___scrt_fastfail",))
-@@ -2109 +2111,2 @@ def noreturn_import(ins, iat_names):
+ 
+ 
+ def noreturn_import(ins, iat_names):
+@@ -2106,7 +2111,8 @@ def noreturn_import(ins, iat_names):
+     # RaiseException can resume after a continuable exception; terminating
+     # another process can return too. Only unconditional local exits end a
+     # raw import call without further argument/control-flow evidence.
 -    exits = {"ExitProcess", "ExitThread", "FatalAppExitA", "FatalExit", "_CxxThrowException"}
 +    exits = {"ExitProcess", "ExitThread", "FatalAppExitA", "FatalExit",
 +             "_CxxThrowException", "_invalid_parameter_noinfo_noreturn", "exit"}
-@@ -2136 +2139,2 @@ def noreturn_callees_from(parsed, iat_names, image=None):
+     return (op.kind == "mem" and op.base is None and op.index is None
+             and iat_names.get(op.disp) in exits)
+ 
+@@ -2133,9 +2139,12 @@ def noreturn_callees_from(parsed, iat_names, image=None):
+         return False
+ 
+     returns = {fn.addr for fn in parsed
 -               if any(i.mnem == "RET" for i in fn.insns) and not ends_process(fn)}
 +               if (any(i.mnem == "RET" for i in fn.insns) and not ends_process(fn)
 +                   and fn.name not in NORETURN_FUNCTIONS)}
-@@ -2138,0 +2143,2 @@ def noreturn_callees_from(parsed, iat_names, image=None):
+     out = set()
+     for fn in parsed:
 +        if fn.name in NORETURN_FUNCTIONS:
 +            out.add(fn.addr)
-@@ -5010,0 +5017,6 @@ class Translator(object):
+         # A loop that cannot fall out of itself never returns either.
+         if Translator.closed_noreturn_loop(fn):
+             out.add(fn.addr)
+@@ -5008,6 +5017,12 @@ class Translator(object):
+             return ["recomp_rdtsc(c);"]
+         if m == "CPUID":
+             return ["recomp_cpuid(c);"]
 +        if m == "XGETBV":
 +            # This runtime's guest CPUID never advertises OSXSAVE. Executing
 +            # XGETBV would therefore be an invalid guest instruction; keep a
 +            # named trap here instead of borrowing ARM host CPU state.
 +            self.unmodelled.append((ins.addr, "XGETBV: guest CPUID does not advertise OSXSAVE"))
 +            return ["recomp_unmodelled(c, %s); return;" % hexlit(ins.addr)]
+         if m == "CLI":
+             return ["recomp_cli(c);"]
+         if m == "STI":
