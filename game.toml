@@ -23,6 +23,8 @@ builtin = "none"
 
 [translate]
 listings = "analysis/AoMX.exe"
+animation_counter = 0
+volatile_reads = []
 
 [controls]
 # Start with the on-screen controls; a physical keyboard can be enabled in settings.
