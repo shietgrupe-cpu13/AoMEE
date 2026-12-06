@@ -67,7 +67,7 @@ jobs:
           cfg = game_config.load(Path(".."))
           assert cfg["game"]["sha256"] == "0" * 64
           assert cfg["game"]["entry_point"] == 0x005115A9
-          assert cfg["controls"]["default_layout"] == "pad"
+          assert cfg["controls"]["default_layout"] == "aom-rts"
           print("AoM EE public config parsed; private input identity remains unset.")
           PY
       - name: Run portable recompiler checks without game inputs
@@ -89,6 +89,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld build-essential pkg-config glslc \
+            sccache \
             libasound2-dev libpulse-dev libaudio-dev libjack-dev libsndio-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
             libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev \
@@ -123,12 +124,32 @@ jobs:
             git -C kit apply --unidiff-zero --ignore-whitespace --check "../$patch"
             git -C kit apply --unidiff-zero --ignore-whitespace "../$patch"
           done
+      - name: Identify native compiler cache inputs
+        id: native-cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "kit_sha=$(git -C kit rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          patch_sha=$(cat patches/recomp-kit/*.patch | sha256sum | cut -d ' ' -f 1)
+          echo "patch_sha=$patch_sha" >> "$GITHUB_OUTPUT"
+      - name: Restore native compiler objects
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .cache/sccache-native
+          key: aomee-sccache-linux-native-${{ steps.native-cache.outputs.kit_sha }}-${{ steps.native-cache.outputs.patch_sha }}
+          restore-keys: |
+            aomee-sccache-linux-native-${{ steps.native-cache.outputs.kit_sha }}-
       - name: Run native runtime regression suites
         working-directory: kit
         env:
           SDL_VIDEODRIVER: dummy
           LIBGL_ALWAYS_SOFTWARE: "1"
+          SCCACHE_DIR: ${{ github.workspace }}/.cache/sccache-native
+          RECOMP_COMPILER_LAUNCHER: sccache
         run: .ci/bin/python tools/test.py --native --preset linux-stub --jobs 4 --exclude-native-test '^d3d9_'
+      - name: Report native compiler cache statistics
+        if: always()
+        run: sccache --show-stats
 
   android-arm64-stub:
     name: Android ARM64 native stub build
