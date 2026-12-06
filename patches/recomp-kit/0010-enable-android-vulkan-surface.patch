@@ -1,0 +1,17 @@
+diff --git a/host/gpu/vulkan/vulkan_device.cpp b/host/gpu/vulkan/vulkan_device.cpp
+index 5725a01..b338dea 100644
+--- a/host/gpu/vulkan/vulkan_device.cpp
++++ b/host/gpu/vulkan/vulkan_device.cpp
+@@ -84,9 +84,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::create() {
+         inst_ext.push_back("VK_KHR_portability_enumeration");
+         inst_flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+     }
+-    for (const char *s :
+-         {"VK_KHR_surface", "VK_EXT_metal_surface", "VK_KHR_win32_surface", "VK_KHR_xlib_surface",
+-          "VK_KHR_xcb_surface", "VK_KHR_wayland_surface", "VK_KHR_get_physical_device_properties2"})
++    for (const char *s : {"VK_KHR_surface", "VK_EXT_metal_surface", "VK_KHR_win32_surface",
++                          "VK_KHR_xlib_surface", "VK_KHR_xcb_surface", "VK_KHR_wayland_surface",
++                          "VK_KHR_android_surface", "VK_KHR_get_physical_device_properties2"})
+         if (has_inst(s))
+             inst_ext.push_back(s);
+     std::vector<const char *> layers;
