@@ -70,8 +70,13 @@ jobs:
         run: |
           set -euo pipefail
           for patch in patches/recomp-kit/*.patch; do
-            git -C kit apply --unidiff-zero --ignore-whitespace --check "../$patch"
-            git -C kit apply --unidiff-zero --ignore-whitespace "../$patch"
+            if [[ "$patch" == *0011-android-in-place-game-storage.patch ]]; then
+              git -C kit apply --3way --check "../$patch"
+              git -C kit apply --3way "../$patch"
+            else
+              git -C kit apply --unidiff-zero --ignore-whitespace --check "../$patch"
+              git -C kit apply --unidiff-zero --ignore-whitespace "../$patch"
+            fi
           done
       - name: Run D3D9 regressions (failure does not gate AoMEE)
         working-directory: kit
