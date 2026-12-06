@@ -87,6 +87,44 @@ index bf924bd..9f66cbe 100644
      std::vector<std::vector<ControlState>> states_; // sized from layout_
      KeypadModifiers modifiers_;
      uint32_t generation_ = 0;
+diff --git a/host/gpu/tests/gpu_contract_tests.cpp b/host/gpu/tests/gpu_contract_tests.cpp
+index 8dab5c4..f70cd0f 100644
+--- a/host/gpu/tests/gpu_contract_tests.cpp
++++ b/host/gpu/tests/gpu_contract_tests.cpp
+@@ -7,6 +7,8 @@
+ #include "../../../platform/os.h"
+ #include "../gpu_factory.h"
+ #include <algorithm>
++#include <chrono>
++#include <condition_variable>
+ 
+ #include <math.h>
+ #include <mutex>
+@@ -136,14 +138,24 @@ static void test_clear_and_compositor_draw() {
+     d->set_sampler(cb, Stage::Fragment, 0, SamplerState{});
+     d->draw(cb, Primitive::TriangleStrip, 0, 4);
+     d->end_render_pass(cb);
++    std::mutex callback_mutex;
++    std::condition_variable callback_done;
++    bool callback_arrived = false;
+     bool completed = false;
+     double gpu_ms = -1;
+     d->on_complete(cb, [&](CommandStatus s, double ms) {
++        std::lock_guard lock(callback_mutex);
+         completed = s == CommandStatus::Completed;
+         gpu_ms = ms;
++        callback_arrived = true;
++        callback_done.notify_one();
+     });
+     d->commit(cb);
+     d->wait(cb);
++    {
++        std::unique_lock lock(callback_mutex);
++        CHECK(callback_done.wait_for(lock, std::chrono::seconds(5), [&] { return callback_arrived; }));
++    }
+     CHECK(completed);
+     CHECK(gpu_ms >= 0);
+     CHECK(d->status(cb) == CommandStatus::Completed);
 diff --git a/host/headless_main.cpp b/host/headless_main.cpp
 index adee6b3..742b834 100644
 --- a/host/headless_main.cpp
